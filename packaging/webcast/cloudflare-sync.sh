@@ -21,6 +21,9 @@
 #   Account · Access: Organizations, Identity Providers, and Groups · Read
 #   Account · Cloudflare Tunnel · Edit
 #   Zone · DNS · Edit            (Zone Resources: only your domain)
+# and, for ../webcast-realtime/deploy.sh and webcast-off.sh (the Worker):
+#   Account · Workers Scripts · Edit
+#   Zone · Workers Routes · Edit (same zone)
 # and save it (just the token) to ~/.config/webcast/cloudflare-token with mode 600.
 # The token is never printed or written anywhere else.
 set -euo pipefail
