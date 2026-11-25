@@ -9,6 +9,8 @@ Legend: **P1** needed for a smooth v1 experience · **P2** valuable · **P3** ni
 ## Browser-only experiment (`packaging/webcast/`)
 
 - [ ] **P1 — Field-test webcast**: deploy on Oracle Always Free, publish a window from Chrome on Bluefin at 1080p60 H264 ~8 Mbit/s, watch from 2–3 friends (incl. Windows + phone). Record latency, quality, CPU, and whether game audio comes through. Decides whether the iroh-live daemon path stays.
+- [ ] **P1 — Deploy `packaging/webcast-realtime`** (needs Workers deploy access), then verify from outside: unauthenticated requests refused, viewer refused on go-live, budget stop with real media, game audio on Bluefin. Write its README and add `cargo fmt/clippy/test` for the crate to CI.
+- [ ] **P2 — Email one-time-PIN login** for friends without Cloudflare accounts (enable the IdP, restrict the webcast Access apps to it).
 - [ ] **P2 — If webcast wins**: `/stream` in the bot posts an https Watch link to the webcast server (no pairing/daemon); per-user stream paths + publish tokens instead of one shared `live` path.
 
 ## Release readiness (v0.5.x)

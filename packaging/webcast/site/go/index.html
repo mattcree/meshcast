@@ -72,13 +72,17 @@ const AUDIO_BITRATE_KBPS = 128;
 const PATH = "live";
 
 const $ = (id) => document.getElementById(id);
-const watchUrl = new URL("/", location.href).href;
+let watchUrl = new URL("/", location.href).href; // replaced by /go/config.json on the server
 let publisher = null;
 let stream = null;
 
+// The password is never stored by this page; let the browser's password manager fill it.
 $("user").value = localStorage.getItem("webcast.user") || "";
-$("pass").value = localStorage.getItem("webcast.pass") || "";
 $("link").textContent = watchUrl;
+fetch("config.json", { cache: "no-store" })
+  .then((r) => (r.ok ? r.json() : null))
+  .then((c) => { if (c && c.watchUrl) { watchUrl = c.watchUrl; $("link").textContent = watchUrl; } })
+  .catch(() => {});
 
 function setStatus(text, cls = "") {
   $("status").textContent = text;
@@ -154,8 +158,13 @@ async function goLive(ev) {
     onError: (err) => {
       if (/\b401\b|auth/i.test(String(err))) { // publisher.js reports "bad status code 401"
         stop();
-        localStorage.removeItem("webcast.pass");
         alertLogin("Wrong username or password.");
+        return;
+      }
+      if (/fetch|network/i.test(String(err))) {
+        // Usually an expired Cloudflare login: requests get redirected to the login page.
+        setStatus("Lost contact with the server — if this persists, reload the page to sign in again.", "err");
+        $("dot").className = "dot";
         return;
       }
       setStatus(`${err} — retrying…`, "err");
@@ -163,7 +172,6 @@ async function goLive(ev) {
     },
     onConnected: () => {
       localStorage.setItem("webcast.user", user);
-      localStorage.setItem("webcast.pass", pass);
       setStatus(`Live${hasAudio ? " with sound" : " (no sound)"} — share the watch link.`, "ok");
       $("dot").className = "dot live";
       $("title").textContent = "You're live";

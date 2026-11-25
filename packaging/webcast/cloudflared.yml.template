@@ -1,0 +1,26 @@
+# cloudflared tunnel config. setup.sh fills the @PLACEHOLDERS@ into state/cloudflared/config.yml.
+# Each hostname has its own Cloudflare Access application; cloudflared rejects any
+# request that doesn't carry a valid Access JWT for *that* application's audience,
+# so even a mistake in the Cloudflare dashboard can't open the origin.
+tunnel: @TUNNEL_ID@
+credentials-file: /etc/cloudflared/@TUNNEL_ID@.json
+no-autoupdate: true
+
+ingress:
+  - hostname: @VIEWER_HOST@
+    service: http://127.0.0.1:8080
+    originRequest:
+      access:
+        required: true
+        teamName: @CF_TEAM@
+        audTag: ["@VIEWER_AUD@"]
+
+  - hostname: @STREAMER_HOST@
+    service: http://127.0.0.1:8081
+    originRequest:
+      access:
+        required: true
+        teamName: @CF_TEAM@
+        audTag: ["@STREAMER_AUD@"]
+
+  - service: http_status:404

@@ -1,0 +1,36 @@
+# Rendered into wrangler.toml (git-ignored) by deploy.sh / dev.sh. Don't edit the output.
+name = "webcast"
+main = "build/worker/shim.mjs"
+compatibility_date = "2026-11-01"
+
+# No public *.workers.dev or preview URLs: those would bypass Cloudflare Access.
+workers_dev = false
+preview_urls = false
+
+[build]
+command = "cargo install -q worker-build@0.9.0 && worker-build --release"
+
+[[durable_objects.bindings]]
+name = "BROADCAST"
+class_name = "Broadcast"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["Broadcast"]
+
+@ROUTES@
+
+[vars]
+TEAM_DOMAIN = "@TEAM_DOMAIN@"
+VIEWER_HOST = "@VIEWER_HOST@"
+STREAMER_HOST = "@STREAMER_HOST@"
+VIEWER_AUD = "@VIEWER_AUD@"
+STREAMER_AUD = "@STREAMER_AUD@"
+REALTIME_APP_ID = "@REALTIME_APP_ID@"
+ALLOWED_USERS = '@ALLOWED_USERS@'
+# Money safety. Budget is for a rolling 31 days; Cloudflare's free allowance is 1,000 GB/month.
+BUDGET_GB = "700"
+ACCOUNTING_MBPS = "10"
+MAX_VIEWERS = "6"
+MAX_SESSIONS_PER_EMAIL = "2"
+MAX_STREAM_MINUTES = "240"

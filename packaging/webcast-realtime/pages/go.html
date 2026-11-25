@@ -1,0 +1,203 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Go live</title>
+<style>
+  :root { color-scheme: dark; --bg:#0f1115; --panel:#181b22; --line:#2a2f3a; --text:#e8eaf0; --dim:#9aa0ad; --live:#e5484d; --ok:#3dd68c; --warn:#f5a524; }
+  * { box-sizing: border-box; }
+  body { margin:0; min-height:100vh; display:grid; place-items:center; background:var(--bg); color:var(--text);
+         font: 15px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  main { width:min(720px, 92vw); display:grid; gap:16px; }
+  h1 { margin:0; font-size:22px; font-weight:600; display:flex; align-items:center; gap:10px; }
+  .dot { width:10px; height:10px; border-radius:50%; background:var(--dim); }
+  .dot.live { background:var(--live); box-shadow:0 0 0 4px rgb(229 72 77 / .25); }
+  .panel { background:var(--panel); border:1px solid var(--line); border-radius:12px; padding:16px; display:grid; gap:12px; }
+  .row { display:flex; gap:10px; align-items:center; flex-wrap:wrap; }
+  button { font:inherit; font-weight:600; border:0; border-radius:10px; padding:12px 18px; cursor:pointer; background:#2a2f3a; color:var(--text); }
+  button.go { background:var(--live); color:#fff; font-size:17px; padding:14px 22px; }
+  button:disabled { opacity:.5; cursor:default; }
+  .preset { display:grid; gap:2px; text-align:left; }
+  .preset small { font-weight:400; color:#ffd7d8; }
+  video { width:100%; aspect-ratio:16/9; background:#000; border-radius:12px; border:1px solid var(--line); }
+  #status { color:var(--dim); min-height:1.5em; }
+  #status.ok { color:var(--ok); } #status.err { color:var(--live); }
+  .note { color:var(--warn); font-size:14px; }
+  .err { color:var(--live); font-size:14px; }
+  code { background:var(--bg); border:1px solid var(--line); border-radius:6px; padding:6px 9px; flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .hint { color:var(--dim); font-size:13px; margin:0; }
+  [hidden] { display:none !important; }
+</style>
+</head>
+<body>
+<main>
+  <h1><span class="dot" id="dot"></span><span id="title">Go live</span></h1>
+
+  <div class="panel" id="start">
+    <div class="row">
+      <button class="go preset" data-preset="game"><span>Go live: Game</span><small>1080p · 60 fps</small></button>
+      <button class="go preset" data-preset="film"><span>Go live: Film / video</span><small>1080p · 30 fps · lighter</small></button>
+    </div>
+    <p class="hint">Then pick a window, or a tab / entire screen with “Share audio” ticked for sound. Your microphone is never captured.</p>
+    <p class="hint" id="budget"></p>
+    <div id="startErr" class="err" role="alert" hidden></div>
+  </div>
+
+  <div class="panel" id="live" hidden>
+    <video id="preview" muted autoplay playsinline></video>
+    <div id="status"></div>
+    <div id="note" class="note" hidden></div>
+    <div class="row">
+      <code id="link"></code>
+      <button id="copy" type="button">Copy watch link</button>
+      <button id="stop" type="button">Stop</button>
+    </div>
+  </div>
+</main>
+<script>
+"use strict";
+const PRESETS = {
+  game: { maxBitrate: 6_000_000, frameRate: 60, contentHint: "motion" },
+  film: { maxBitrate: 4_000_000, frameRate: 30, contentHint: "motion" },
+};
+const ICE = [{ urls: "stun:stun.cloudflare.com:3478" }];
+const $ = (id) => document.getElementById(id);
+let pc = null, stream = null, sessionId = null, beat = null, endsAt = 0, watchUrl = "";
+
+async function api(path, body) {
+  const res = await fetch(path, body === undefined ? { cache: "no-store" } : {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+  });
+  if (res.redirected || res.status === 401 || (res.headers.get("Content-Type") || "").startsWith("text/html")) {
+    throw new Error("Your sign-in expired. Reload the page.");
+  }
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || data.error) throw new Error(data.error || `server error (${res.status})`);
+  return data;
+}
+
+function showStartError(msg) { $("startErr").textContent = msg; $("startErr").hidden = !msg; }
+function setStatus(text, cls = "") { $("status").textContent = text; $("status").className = cls; }
+
+async function refreshStatus() {
+  try {
+    const s = await api("/api/status");
+    watchUrl = s.watch_url; $("link").textContent = watchUrl;
+    $("budget").textContent = `Usage this month (rolling 31 days): ${s.used_gb} GB of the ${s.budget_gb} GB safety budget.`;
+    if (s.last_stop && !sessionId) $("budget").textContent += ` Last stream ended: ${s.last_stop.reason}.`;
+  } catch (e) { showStartError(e.message); }
+}
+
+function describeCaptureError(err) {
+  const msg = String((err && err.message) || err);
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getDisplayMedia) return "This browser can't share the screen. Use Chrome or Edge on a computer.";
+  if (err && err.name === "NotAllowedError" && /system/i.test(msg)) return "Your computer blocked screen sharing. On Linux, approve the system “Share screen” dialog.";
+  if (err && err.name === "NotAllowedError") return "Screen sharing was cancelled or blocked. Try again; if no picker appears, reset this site's permissions (icon left of the address bar) and reload.";
+  return `Couldn't start screen sharing: ${msg}`;
+}
+
+const waitIce = (pc) => new Promise((resolve) => {
+  if (pc.iceGatheringState === "complete") return resolve();
+  const t = setTimeout(resolve, 3000);
+  pc.addEventListener("icegatheringstatechange", () => { if (pc.iceGatheringState === "complete") { clearTimeout(t); resolve(); } });
+});
+
+async function goLive(presetName) {
+  const preset = PRESETS[presetName];
+  showStartError("");
+  document.querySelectorAll(".preset").forEach((b) => (b.disabled = true));
+  try {
+    stream = await navigator.mediaDevices.getDisplayMedia({
+      video: { width: { ideal: 1920 }, height: { ideal: 1080 }, frameRate: { ideal: preset.frameRate, max: preset.frameRate } },
+      audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false },
+      systemAudio: "include", surfaceSwitching: "include", selfBrowserSurface: "exclude",
+    });
+  } catch (err) {
+    document.querySelectorAll(".preset").forEach((b) => (b.disabled = false));
+    showStartError(describeCaptureError(err));
+    return;
+  }
+  const [video] = stream.getVideoTracks();
+  const [audio] = stream.getAudioTracks();
+  if ("contentHint" in video) video.contentHint = preset.contentHint;
+  video.addEventListener("ended", () => stop("You stopped sharing."));
+
+  pc = new RTCPeerConnection({ iceServers: ICE, bundlePolicy: "max-bundle" });
+  const vt = pc.addTransceiver(video, { direction: "sendonly", streams: [stream],
+    sendEncodings: [{ maxBitrate: preset.maxBitrate, maxFramerate: preset.frameRate }] });
+  // Prefer H.264 so every browser (incl. Safari/iPhone) can play it.
+  const caps = RTCRtpSender.getCapabilities && RTCRtpSender.getCapabilities("video");
+  if (caps && vt.setCodecPreferences) {
+    const h264 = caps.codecs.filter((c) => /h264/i.test(c.mimeType));
+    if (h264.length) vt.setCodecPreferences([...h264, ...caps.codecs.filter((c) => !/h264/i.test(c.mimeType))]);
+  }
+  const tracks = [{ t: vt, trackName: "video" }];
+  if (audio) tracks.push({ t: pc.addTransceiver(audio, { direction: "sendonly", streams: [stream], sendEncodings: [{ maxBitrate: 128_000 }] }), trackName: "audio" });
+
+  $("start").hidden = true; $("live").hidden = false;
+  $("preview").srcObject = stream;
+  $("note").hidden = !!audio;
+  $("note").textContent = audio ? "" : "No sound is being shared. For sound: Stop, then share a tab or the entire screen with “Share audio” ticked.";
+  setStatus("Connecting…");
+
+  try {
+    await pc.setLocalDescription(await pc.createOffer());
+    await waitIce(pc);
+    const res = await api("/api/publish", {
+      sdp: pc.localDescription.sdp,
+      tracks: tracks.map(({ t, trackName }) => ({ mid: t.mid, track_name: trackName })),
+    });
+    sessionId = res.session_id; endsAt = res.ends_at;
+    await pc.setRemoteDescription({ type: "answer", sdp: res.answer });
+  } catch (e) {
+    stop(e.message, true);
+    return;
+  }
+  $("dot").className = "dot live"; $("title").textContent = "You're live"; document.title = "🔴 Live";
+  beat = setInterval(heartbeat, 20000);
+  heartbeat();
+}
+
+async function heartbeat() {
+  if (!sessionId) return;
+  if (Date.now() >= endsAt) return stop("Maximum stream length reached.");
+  try {
+    const s = await api("/api/heartbeat", { session_id: sessionId });
+    if (s.ended) return stop(`Stream ended: ${s.last_stop ? s.last_stop.reason : "stopped by the server"}.`);
+    const mins = Math.max(0, Math.round((endsAt - Date.now()) / 60000));
+    setStatus(`Live${$("note").hidden ? " with sound" : " (no sound)"} · ${s.viewers}/${s.max_viewers} watching · auto-stops in ${mins} min`, "ok");
+  } catch (e) {
+    setStatus(`${e.message}`, "err");
+  }
+}
+
+async function stop(reason = "", isError = false) {
+  const sid = sessionId;
+  sessionId = null;
+  clearInterval(beat);
+  if (sid) api("/api/stop", {}).catch(() => {});
+  if (pc) { pc.close(); pc = null; }
+  if (stream) { stream.getTracks().forEach((t) => t.stop()); stream = null; }
+  $("preview").srcObject = null;
+  $("live").hidden = true; $("start").hidden = false;
+  document.querySelectorAll(".preset").forEach((b) => (b.disabled = false));
+  $("dot").className = "dot"; $("title").textContent = "Go live"; document.title = "Go live";
+  showStartError(isError ? reason : "");
+  if (!isError && reason) $("budget").textContent = reason;
+  refreshStatus();
+}
+
+document.querySelectorAll(".preset").forEach((b) => b.addEventListener("click", () => goLive(b.dataset.preset)));
+$("stop").addEventListener("click", () => stop("Stopped."));
+$("copy").addEventListener("click", async () => {
+  await navigator.clipboard.writeText(watchUrl);
+  $("copy").textContent = "Copied"; setTimeout(() => ($("copy").textContent = "Copy watch link"), 1500);
+});
+window.addEventListener("pagehide", () => {
+  if (sessionId) fetch("/api/stop", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}", keepalive: true });
+});
+refreshStatus();
+</script>
+</body>
+</html>

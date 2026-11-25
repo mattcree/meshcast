@@ -17,7 +17,10 @@ crates/meshcast-cli/      `meshcast`: daemon (Session state machine), watch (vie
 crates/meshcast-app/      `meshcast-app`: egui window; tray module for macOS/Windows only
 scripts/                  install.sh / install.ps1 / uninstall.sh (desktop), deploy-bot.sh (server), meshcast-tray.py
 packaging/                linux/*.desktop templates, bot/{Dockerfile,docker-compose.yml},
-                          webcast/ (experimental browser-only sharing: MediaMTX + Caddy, Oracle free tier)
+                          webcast/ (experimental browser-only sharing: MediaMTX + Caddy + cloudflared behind
+                          Cloudflare Access; setup.sh renders git-ignored state/; Oracle free tier),
+                          webcast-realtime/ (standalone Rust Worker crate, wasm32: Access-gated screen sharing over
+                          Cloudflare Realtime SFU with a hard usage budget; `cargo test` there, not in the workspace)
 .github/workflows/        ci.yml (fmt/clippy/test + mac/win check), release.yml (archives, bot, image, checksums)
 docs/                     DESIGN.md, DISCORD-SETUP.md, REMOTE-CONTROL.md, HARDENING-PLAN.md (review findings + execution plan)
 ```

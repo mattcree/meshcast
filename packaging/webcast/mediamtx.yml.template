@@ -34,11 +34,14 @@ playback: false
 
 # ---- WebRTC ----
 webrtc: true
-# Pages + WHIP/WHEP handshake: local only, Caddy terminates TLS in front.
+# Pages + WHIP/WHEP handshake: loopback only; reached via cloudflared → Caddy.
 webrtcAddress: 127.0.0.1:8889
 webrtcEncryption: false
 webrtcTrustedProxies: ["127.0.0.1"]
-# Media: one fixed UDP port, opened in the Oracle security list + host firewall.
+# Only our two hostnames may call WHIP/WHEP from a browser.
+webrtcAllowOrigins: ["https://@VIEWER_HOST@", "https://@STREAMER_HOST@"]
+# Media: one fixed UDP port — the only inbound port. It only completes ICE/DTLS
+# for sessions created by an authenticated WHIP/WHEP request.
 webrtcLocalUDPAddress: :8189
 webrtcLocalTCPAddress: ""
 # The VM only sees its private 10.x address (Oracle does 1:1 NAT), so don't

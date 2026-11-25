@@ -1,52 +1,95 @@
-# Webcast: zero-install screen sharing from the browser
+# Webcast: locked-down, zero-install screen sharing from the browser
 
-You share a window from Chrome; friends watch a link in any browser. Nothing to install on either side.
-A small server (MediaMTX) receives your stream once and fans it out to viewers, so your home upload stays at one stream (~8 Mbit/s at 1080p60) however many people watch.
+You go live from Chrome; friends watch in any browser. Nothing to install. Everyone signs in through **Cloudflare Access**, and only people on your list get in.
 
 ```
-Chrome tab "share window" ──WebRTC (WHIP)──▶ MediaMTX on VPS ──WebRTC (WHEP)──▶ friends' browsers
-                                  HTTPS via Caddy; media on UDP 8189
+browser ──HTTPS──▶ Cloudflare Access ──tunnel──▶ cloudflared ──▶ Caddy ──▶ MediaMTX      (pages + stream setup)
+browser ──UDP 8189 (encrypted WebRTC video)────────────────────────────────▶ MediaMTX      (video only)
 ```
 
-- **Publishing** needs a username + password (browser prompt). **Watching** is open to anyone with the link.
-- One stream at a time, at path `live`.
+| Address | Who | What |
+|---|---|---|
+| `https://golive.<domain>` | streamers | One-button **Go live** page |
+| `https://watch.<domain>` | viewers (+ streamers) | Watch page |
 
-This is separate from the Meshcast daemon/app; it's an experiment to see whether a browser-only flow is good enough (see `BACKLOG.md`).
+## Security model
+
+Every request for a page or stream setup has to get past four checks:
+
+1. **Cloudflare Access login + policy.** Sign in (Google or an emailed one-time code); your email must be on that hostname's policy.
+2. **cloudflared verifies Cloudflare's signed Access token** for *that hostname's* application (team + audience tag). This stops anything that didn't come through the right Access app: a deleted or misconfigured app, a viewer token used on the go-live host, or any attempt to reach the tunnel without Access. It does **not** check *who* the person is; that's the policy's job (1) and the allowlist's (3).
+3. **Server-side allowlist** (`allowed-users.txt`, enforced by Caddy): default deny, exactly one identity that must match exactly. This is the backstop if a Cloudflare policy is ever made too broad. It reads the identity header Cloudflare Access attaches, so it relies on (1) and (2) being in front of it. The watch host also only exposes the watch page and the *read* endpoints; streaming endpoints don't exist there.
+4. **Publish password** for going live, stored on the server only as a hash. It doesn't depend on Cloudflare's access decisions. Cloudflare does handle the HTTPS for pages and stream setup, so it can see that traffic (including this password).
+
+**What Cloudflare can and can't see:** Cloudflare is trusted with logins and the page/stream-setup traffic. The **video and audio never pass through Cloudflare**: they go straight from browsers to the server over WebRTC (encrypted end to end between browser and server).
+
+And the server:
+- **No public web ports.** The tunnel dials *out* to Cloudflare. Inbound is only UDP 8189 (video) plus SSH from your IP. Port scans of the server find no website.
+- Containers run **non-root, read-only, with no Linux capabilities**; services listen on 127.0.0.1 only.
+- **SSH key-only**, no root login; **automatic security updates**.
+- The server only ever holds its own tunnel key. Your Cloudflare API token stays on your machine.
+
+**Known limits** (by design of WebRTC/Access):
+- **UDP 8189 is open to the internet.** It only completes encrypted video sessions that were created by an authenticated request; it serves nothing on its own.
+- **Removing someone doesn't kick them from a stream they're already watching.** It takes effect at their next connection. Restart MediaMTX (`sudo docker compose restart mediamtx`) to cut everyone off immediately.
+- **Peers learn the server's IP** (needed for the video). They never learn yours: you connect to the server, not to them.
 
 ---
 
-## 1. Create the Oracle Cloud VM (Always Free)
+## 1. Oracle Cloud VM (Always Free)
 
-1. Sign up at <https://www.oracle.com/cloud/free/>. **Pick your home region carefully**: it can't be changed later, and free ARM servers only run there. UK South (London) is the natural choice from the UK. If free capacity is always short there, a less busy region (e.g. Frankfurt or Amsterdam) is fine for latency.
+1. Sign up at <https://www.oracle.com/cloud/free/>. Home region: **UK South (London)** (permanent; free ARM servers only run there).
 2. **Compute → Instances → Create instance**:
-   - **Image**: *Canonical Ubuntu 24.04* (the setup script expects Ubuntu).
-   - **Shape**: *Ampere → VM.Standard.A1.Flex*, **1 OCPU / 6 GB** is plenty (it only forwards packets).
-   - **Networking**: keep "Assign a public IPv4 address" ticked.
-   - **SSH keys**: upload your public key (`~/.ssh/id_ed25519.pub`).
-   - If you get **"Out of capacity"**, retry later or pick a different availability domain.
-3. Note the instance's **Public IP**.
+   - Image **Canonical Ubuntu 24.04**, shape **Ampere VM.Standard.A1.Flex, 1 OCPU / 6 GB**.
+   - Keep "Assign a public IPv4 address"; upload your SSH public key.
+   - "Out of capacity" → retry later or another availability domain.
+3. Instance page → Subnet → **Security** / *Default Security List*:
+   - **Delete** the default `0.0.0.0/0 TCP 22` rule and **add** `TCP 22` from **your home IP** (`<ip>/32`; find it at <https://ifconfig.me>).
+   - **Add** `UDP 8189` from `0.0.0.0/0`.
+   - Nothing else. **No 80/443.**
+   - *If your home IP changes and SSH stops working*: edit this rule in the console. The console is your recovery path.
 
-## 2. Open the ports in Oracle's firewall (security list)
+## 2. Domain on Cloudflare
 
-Instance page → the **Subnet** link → **Security** (or *Security Lists*) → *Default Security List* → **Add Ingress Rules**, three rules, source `0.0.0.0/0`:
+The domain's DNS must be on Cloudflare (free plan): **Add a site** → follow the nameserver change at your registrar. If the domain already hosts email or a website, Cloudflare imports the existing records; check them before switching nameservers.
 
-| Protocol | Destination port | Why |
-|---|---|---|
-| TCP | 80 | Let's Encrypt certificate check |
-| TCP | 443 | Web pages + stream setup (HTTPS) |
-| UDP | 8189 | The video itself |
+You'll use two subdomains, e.g. `watch.<domain>` and `golive.<domain>`. Keep them **one level deep**: Cloudflare's free certificate covers `*.<domain>` but not `watch.cast.<domain>`. Don't create their DNS records yourself; `setup.sh` does.
 
-(The VM also has its own firewall; `setup.sh` opens the same ports there.)
+## 3. Cloudflare: one-time dashboard step + API token
 
-## 3. A domain (optional)
+1. Cloudflare dashboard → **Zero Trust** → pick a **team name** and the **Free** plan (up to 50 users). That's the only manual Cloudflare step.
+   Login methods: *One-time PIN* (emailed code) is on by default; optionally add **Google** under Settings → Authentication.
+2. **My Profile → API Tokens → Create Token → Custom token**:
+   - Account · **Access: Apps and Policies** · Edit
+   - Account · **Access: Organizations, Identity Providers, and Groups** · Read
+   - Account · **Cloudflare Tunnel** · Edit
+   - Zone · **DNS** · Edit, with *Zone Resources* = only your domain
+   - Optional: *Client IP Address Filtering* = your home IP, and a TTL.
+3. Save just the token on **your machine** (never in the repo, never on the server):
+   ```bash
+   mkdir -p ~/.config/webcast && install -m 600 /dev/null ~/.config/webcast/cloudflare-token
+   $EDITOR ~/.config/webcast/cloudflare-token     # paste the token, save
+   ```
 
-Browsers only allow screen sharing on HTTPS, so you need a name for the certificate. Either:
-- **No domain**: use the free `<ip-with-dashes>.sslip.io` name, e.g. `203-0-113-7.sslip.io`. It resolves to your IP with no setup. `setup.sh` offers it as the default. sslip.io is shared by many users, so if Let's Encrypt refuses a certificate for it (rate limits; visible in `docker compose logs caddy`), switch to a real domain.
-- **Your own domain**: add an `A` record (e.g. `cast.example.com → <public IP>`), DNS-only. If you use Cloudflare, turn off the orange-cloud proxy: it can't carry the UDP video.
+## 4. Configure (on your machine)
 
-## 4. Install
+```bash
+cd packaging/webcast
+cp webcast.env.example webcast.env              # set PUBLIC_IP, VIEWER_HOST, STREAMER_HOST
+cp allowed-users.example.txt allowed-users.txt  # lowercase emails + role (streamer/viewer)
+./cloudflare-sync.sh --with-tunnel
+```
 
-From your machine:
+`cloudflare-sync.sh --with-tunnel` makes Cloudflare match `allowed-users.txt` (**the single list of people**):
+- Access policies `webcast-viewers` / `webcast-streamers` hold exactly those emails.
+- Access applications for both hostnames use them, with 24 h sessions.
+- A tunnel named `webcast` is created once. Its key is written to `tunnel.json`, which only goes to the server.
+- Proxied DNS records for both hostnames point at the tunnel.
+- It fills `CF_TEAM`, `VIEWER_AUD`, `STREAMER_AUD` into `webcast.env`.
+
+`webcast.env`, `allowed-users.txt` and `tunnel.json` are git-ignored. **`tunnel.json` is a secret.** Anyone with it can serve traffic for your two hostnames (behind Access).
+
+## 5. Install on the server
 
 ```bash
 scp -r packaging/webcast ubuntu@<public-ip>:~/
@@ -54,43 +97,66 @@ ssh ubuntu@<public-ip>
 cd ~/webcast && sudo ./setup.sh
 ```
 
-The script installs Docker, opens the host firewall, writes `mediamtx.yml` (it stores only a hash of your password) and starts the two containers. At the end it prints your URLs and a generated password. **Save the password; it's shown once.** Re-running the script makes a new one; to keep yours, pass it in with `PUBLISH_PASS=... sudo -E ./setup.sh`.
+It installs everything, applies the lockdown, starts the containers, and prints the **publish password once**. Save it in your password manager. The server never gets your API token or any account-wide Cloudflare credential.
 
-## 5. Stream
+## 6. Go live
 
-1. Open `https://<domain>/go` in **Chrome/Edge**, enter the username/password (remembered after the first successful stream), click **Go live**.
-2. Pick what to share and approve the system dialog (on GNOME there's a second "share screen?" prompt).
-   Settings are fixed for games and video: 1080p · 60 fps · H.264 · ~8 Mbit/s · stereo audio without voice processing.
-3. The page shows a preview and whether sound is included; **Copy watch link** gives friends `https://<domain>`. Viewers start **muted** (browser autoplay rules); they click unmute.
+1. Open `https://golive.<domain>` in **Chrome/Edge**, sign in through Cloudflare, enter the publish username/password (your password manager can fill it), click **Go live**.
+2. Pick what to share and approve the system dialog.
+   Settings are fixed for games and video: 1080p · 60 fps · H.264 · ~8 Mbit/s · stereo audio.
+3. **Copy watch link** → send friends `https://watch.<domain>`. They sign in once (24 h), then click unmute.
 
-Your **microphone is never captured** (browser screen sharing can't). The full-control MediaMTX page is still at `/live/publish` if ever needed.
+Audio: your **microphone is never captured**. Sharing a **tab** includes only that tab's sound. **Entire screen** with system audio (Windows; Linux varies) includes everything you hear, Discord voices too. A single **window** has no sound. **Fullscreen games:** use borderless windowed.
 
-**Audio caveat:** Chrome only provides it when sharing a **tab** or (on Windows) the **whole screen**. A single *window* comes through as video only, and on Linux whole-screen sharing has historically been video-only too. Whole-screen *system* audio includes everything you hear, Discord voices too; sharing a **tab** captures only that tab. So check game audio first. If it's missing, OBS can publish to the same server instead. That means installing OBS, on your machine only: *Settings → Stream → Service: WHIP*, *Server* `https://<domain>/live/whip`, *Bearer Token* `<username>:<password>`.
+## 7. Verify the lockdown (do this once, from outside)
 
-**Fullscreen games:** exclusive fullscreen can capture as black; use borderless windowed.
+From a browser/device **not** signed in to Cloudflare (e.g. a private window or phone on mobile data):
 
-## Operating it
+- [ ] `https://watch.<domain>` → Cloudflare login page, not the stream.
+- [ ] `curl -sI https://watch.<domain>/live/whep` → `302` to `cloudflareaccess.com` (or `403`), never `200`/`404` from the server.
+- [ ] `curl -sI https://golive.<domain>/live/whip` → same.
+- [ ] Signed in as a **viewer**: `https://golive.<domain>` is refused.
+- [ ] **Token check (layer 2) works on its own:** on the server, change one character of `STREAMER_AUD` in `~/webcast/webcast.env`, run `sudo ./setup.sh`, and sign in to `https://golive.<domain>`. It must fail with an Access/403 error from cloudflared even though Cloudflare let you log in. Put the right value back and re-run setup.
+- [ ] `nmap -Pn -p 22,80,443,8080,8081,8889 <public-ip>` from outside → only 22 (and only from your IP), the rest filtered.
+
+## Managing people
+
+1. Edit `allowed-users.txt` on your machine.
+2. `./cloudflare-sync.sh --with-tunnel` (updates the Cloudflare policies).
+3. Copy it to the server and re-run setup (updates the server-side allowlist):
+   ```bash
+   scp allowed-users.txt ubuntu@<public-ip>:~/webcast/ && ssh ubuntu@<public-ip> 'cd ~/webcast && sudo ./setup.sh'
+   ```
+
+New publish password: `sudo ./setup.sh --reset-password`.
+
+## Operating
 
 ```bash
 cd ~/webcast
-sudo docker compose logs -f          # what's happening (auth failures, viewers connecting)
-sudo docker compose restart
-sudo docker compose pull && sudo docker compose up -d   # after bumping image tags
+sudo docker compose ps
+sudo docker compose logs -f               # auth failures, viewers connecting
+sudo docker compose restart mediamtx      # drop all current viewers
 ```
 
-Upgrading MediaMTX: bump the tag in `docker-compose.yml` and check its release notes for config changes; the template is written against **v1.21.4**.
+Upgrades: bump image tags in `docker-compose.yml` (check MediaMTX release notes; the template targets **v1.21.4**), copy the folder over, `sudo ./setup.sh`. Security updates for Ubuntu install automatically.
+
+Changing hostnames later: update `webcast.env`, re-run `./cloudflare-sync.sh --with-tunnel` (it creates apps/DNS for the new names; delete the old apps and DNS records in the dashboard), copy the folder over and re-run setup.
+
+Lost `tunnel.json`: delete the `webcast` tunnel in Zero Trust → Networks → Tunnels, then re-run `./cloudflare-sync.sh --with-tunnel` (makes a new one) and setup.
 
 ## Oracle Always Free caveats
 
-- **Idle reclamation**: Oracle may reclaim Always Free instances that look idle for a week (very low CPU/network/memory use). A stream server that sits idle between sessions is at risk. The common fix is upgrading the account to **Pay As You Go**: Always Free resources stay free and aren't reclaimed. Set a **budget alert** (e.g. £1) so nothing billable slips through.
-- **Public IP**: the default IP survives reboots but not deleting and recreating the instance. If you use a real domain, update the DNS record and re-run `setup.sh` with the new IP.
-- **Egress**: 10 TB/month free. 1080p60 is about 3.6 GB per viewer-hour, so 5 viewers × 2 h every day ≈ 1.1 TB.
+- **Idle reclamation**: Oracle may reclaim instances that look idle for a week. Upgrading to **Pay As You Go** stops that, and Always Free resources stay free. Set a **£1 budget alert**.
+- **Egress**: 10 TB/month free; 1080p60 is about 3.6 GB per viewer-hour.
 
 ## Troubleshooting
 
 | Symptom | Likely cause |
 |---|---|
-| Browser can't reach the page / certificate error | Port 80/443 missing in the security list, or DNS not pointing at the VM yet |
-| Page loads but video never starts / "ICE failed" | UDP 8189 not open (security list *and* host firewall), or wrong `PUBLIC_IP` in `mediamtx.yml` |
-| Publish says unauthorized | Wrong password; re-run `setup.sh` to set a new one |
-| Choppy at 60 fps | Your upload: try 30 fps or ~5000 kbps |
+| Cloudflare error 1033 / "tunnel not found" | `cloudflared` not running: `sudo docker compose logs cloudflared` |
+| Signed in but "Forbidden" | Email not in `allowed-users.txt` (lowercase, re-run setup) |
+| Signed in but blank / error from cloudflared about Access | AUD tag in `webcast.env` doesn't match that hostname's Access app |
+| Page loads, video never starts | UDP 8189 missing in the security list, or wrong `PUBLIC_IP` |
+| Go live says "Lost contact with the server" | Cloudflare session expired: reload the page |
+| OBS instead of browser | *Service: WHIP*, *Server* `https://golive.<domain>/live/whip`, *Bearer Token* `<user>:<password>`. Cloudflare Access blocks OBS unless you add a **service token**, so not set up by default |

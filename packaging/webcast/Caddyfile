@@ -1,19 +1,48 @@
-# HTTPS (automatic Let's Encrypt cert) in front of MediaMTX's WebRTC pages and
-# WHIP/WHEP endpoints. Media itself bypasses Caddy (UDP 8189 straight to MediaMTX).
-{$DOMAIN} {
-	encode gzip
+# Local router behind cloudflared. Never exposed to the internet: both sites bind
+# to 127.0.0.1 and plain HTTP (TLS is Cloudflare's job). Default deny everywhere.
+#
+# Layers in front of this: Cloudflare Access login + policy, then cloudflared
+# validating the Access JWT for each hostname. This file adds a third check
+# against our own allowlist (state/*.caddy, generated from allowed-users.txt)
+# using the identity header Cloudflare Access attaches.
+{
+	admin off
+	auto_https off
+	persist_config off
+}
 
-	# Bare domain → the watch page, so the link you share can be just https://<domain>
-	redir / /live/ 302
-	redir /go /go/ 302
+# ---- watch.<domain>: viewers. Only the watch page and WHEP (read) endpoints. ----
+http://:8080 {
+	bind 127.0.0.1
+	import /etc/caddy/viewers.caddy
 
-	# One-button "Go live" page (fixed settings for games/video).
-	handle /go/* {
-		root * /srv
-		file_server
+	@watch path /live /live/ /live/reader.js /live/whep /live/whep/*
+
+	route {
+		respond @not_allowed "Forbidden" 403
+		redir / /live/ 302
+		reverse_proxy @watch 127.0.0.1:8889
+		respond "Not found" 404
 	}
+}
 
-	handle {
-		reverse_proxy 127.0.0.1:8889
+# ---- golive.<domain>: streamers. Go-live page + MediaMTX publish (WHIP). ----
+http://:8081 {
+	bind 127.0.0.1
+	import /etc/caddy/streamers.caddy
+
+	@go path /go/*
+	@publish path /live/publisher.js /live/publish /live/whip /live/whip/*
+
+	route {
+		respond @not_allowed "Forbidden" 403
+		redir / /go/ 302
+		redir /go /go/ 302
+		header /go/config.json Content-Type application/json
+		respond /go/config.json `{"watchUrl":"https://{$VIEWER_HOST}/"}` 200
+		root @go /srv
+		file_server @go
+		reverse_proxy @publish 127.0.0.1:8889
+		respond "Not found" 404
 	}
 }

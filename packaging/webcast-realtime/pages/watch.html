@@ -1,0 +1,126 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Watch</title>
+<style>
+  :root { color-scheme: dark; --bg:#0b0c0f; --panel:#15171d; --line:#262a33; --text:#e8eaf0; --dim:#9aa0ad; --live:#e5484d; }
+  * { box-sizing: border-box; }
+  body { margin:0; min-height:100vh; display:grid; place-items:center; background:var(--bg); color:var(--text);
+         font: 15px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  main { width:min(1280px, 96vw); display:grid; gap:12px; }
+  video { width:100%; aspect-ratio:16/9; background:#000; border-radius:12px; }
+  .bar { display:flex; gap:12px; align-items:center; flex-wrap:wrap; }
+  .dot { width:10px; height:10px; border-radius:50%; background:var(--dim); }
+  .dot.live { background:var(--live); }
+  button { font:inherit; font-weight:600; border:0; border-radius:10px; padding:12px 20px; cursor:pointer; background:var(--live); color:#fff; font-size:17px; }
+  button.quiet { background:#2a2f3a; font-size:15px; padding:9px 14px; }
+  button:disabled { opacity:.5; cursor:default; }
+  #msg { color:var(--dim); }
+  [hidden] { display:none !important; }
+</style>
+</head>
+<body>
+<main>
+  <video id="video" playsinline controls hidden></video>
+  <div class="bar">
+    <span class="dot" id="dot"></span>
+    <button id="watch" hidden>Watch with sound</button>
+    <button id="leave" class="quiet" hidden>Leave</button>
+    <button id="full" class="quiet" hidden>Fullscreen</button>
+    <span id="msg">Checking…</span>
+  </div>
+</main>
+<script>
+"use strict";
+const ICE = [{ urls: "stun:stun.cloudflare.com:3478" }];
+const $ = (id) => document.getElementById(id);
+let pc = null, sessionId = null, beat = null, poll = null;
+
+async function api(path, body) {
+  const res = await fetch(path, body === undefined ? { cache: "no-store" } : {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+  });
+  if (res.redirected || (res.headers.get("Content-Type") || "").startsWith("text/html")) throw new Error("Your sign-in expired. Reload the page.");
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || data.error) throw new Error(data.error || `server error (${res.status})`);
+  return data;
+}
+const msg = (t) => ($("msg").textContent = t);
+
+async function check() {
+  try {
+    const s = await api("/api/status");
+    $("dot").className = s.live ? "dot live" : "dot";
+    if (sessionId) return;
+    $("watch").hidden = !s.live;
+    msg(s.live ? `Live now · ${s.viewers}/${s.max_viewers} watching` : "Not live right now. This page checks every 20 seconds.");
+  } catch (e) { msg(e.message); }
+}
+
+const waitIce = (pc) => new Promise((resolve) => {
+  if (pc.iceGatheringState === "complete") return resolve();
+  const t = setTimeout(resolve, 3000);
+  pc.addEventListener("icegatheringstatechange", () => { if (pc.iceGatheringState === "complete") { clearTimeout(t); resolve(); } });
+});
+
+async function watch() {
+  $("watch").disabled = true;
+  msg("Connecting…");
+  try {
+    const res = await api("/api/watch", {});
+    sessionId = res.session_id;
+    pc = new RTCPeerConnection({ iceServers: ICE, bundlePolicy: "max-bundle" });
+    const ms = new MediaStream();
+    pc.ontrack = (e) => { ms.addTrack(e.track); $("video").srcObject = ms; };
+    pc.onconnectionstatechange = () => { if (pc && pc.connectionState === "failed") leave("Connection lost."); };
+    await pc.setRemoteDescription({ type: "offer", sdp: res.offer });
+    await pc.setLocalDescription(await pc.createAnswer());
+    await waitIce(pc);
+    await api("/api/watch/answer", { session_id: sessionId, sdp: pc.localDescription.sdp });
+    $("video").hidden = false;
+    $("video").muted = false;
+    await $("video").play().catch(() => {});
+    $("watch").hidden = true; $("leave").hidden = false; $("full").hidden = false;
+    msg("Watching");
+    beat = setInterval(heartbeat, 20000);
+  } catch (e) {
+    leave(e.message);
+  } finally {
+    $("watch").disabled = false;
+  }
+}
+
+async function heartbeat() {
+  if (!sessionId) return;
+  try {
+    const s = await api("/api/heartbeat", { session_id: sessionId });
+    if (s.ended) return leave(`Stream ended${s.last_stop ? `: ${s.last_stop.reason}` : ""}.`);
+    msg(`Watching · ${s.viewers}/${s.max_viewers} watching`);
+  } catch (e) { msg(e.message); }
+}
+
+function leave(reason) {
+  const sid = sessionId;
+  sessionId = null;
+  clearInterval(beat);
+  if (sid) api("/api/leave", { session_id: sid }).catch(() => {});
+  if (pc) { pc.close(); pc = null; }
+  $("video").srcObject = null; $("video").hidden = true;
+  $("leave").hidden = true; $("full").hidden = true;
+  msg(reason || "Left.");
+  setTimeout(check, 1500);
+}
+
+$("watch").addEventListener("click", watch);
+$("leave").addEventListener("click", () => leave("Left."));
+$("full").addEventListener("click", () => $("video").requestFullscreen && $("video").requestFullscreen());
+window.addEventListener("pagehide", () => {
+  if (sessionId) fetch("/api/leave", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ session_id: sessionId }), keepalive: true });
+});
+check();
+poll = setInterval(check, 20000);
+</script>
+</body>
+</html>

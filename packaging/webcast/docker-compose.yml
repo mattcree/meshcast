@@ -1,28 +1,51 @@
-# Browser-to-browser screen sharing: MediaMTX (WebRTC fan-out) behind Caddy (HTTPS).
-# Generated config lives next to this file; run ./setup.sh rather than editing by hand.
+# Browser-to-browser screen sharing behind Cloudflare Access.
 #
-# Both containers use host networking: WebRTC media is UDP on a fixed port and
-# Docker's NAT only gets in the way. MediaMTX's HTTP listener binds to 127.0.0.1
-# so only Caddy (TLS) is reachable from outside.
+#   friends ─HTTPS─▶ Cloudflare Access (login + allowlist) ─tunnel─▶ cloudflared ─▶ Caddy ─▶ MediaMTX
+#   video   ─UDP 8189───────────────────────────────────────────────────────────────────▶ MediaMTX
+#
+# No inbound TCP is needed: cloudflared dials out to Cloudflare. Every service
+# listens on 127.0.0.1 except MediaMTX's WebRTC UDP port.
+#
+# Generated config lives in ./state (see setup.sh); nothing secret is in this file.
+# All containers: host networking (WebRTC UDP + loopback-only services), non-root,
+# read-only root filesystem, no Linux capabilities, no privilege escalation.
+
+x-hardening: &hardening
+  restart: unless-stopped
+  network_mode: host
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  logging:
+    driver: json-file
+    options: { max-size: "10m", max-file: "3" }
+
 services:
   mediamtx:
+    <<: *hardening
     image: bluenviron/mediamtx:1.21.4
-    restart: unless-stopped
-    network_mode: host
+    user: "65534:65534"
     volumes:
-      - ./mediamtx.yml:/mediamtx.yml:ro
+      - ./state/mediamtx.yml:/mediamtx.yml:ro
 
   caddy:
+    <<: *hardening
     image: caddy:2
-    restart: unless-stopped
-    network_mode: host
-    env_file: .env
+    user: "65534:65534"
+    env_file: ./state/caddy.env
+    environment:
+      XDG_DATA_HOME: /tmp/data
+      XDG_CONFIG_HOME: /tmp/config
+    tmpfs: [/tmp]
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./state/viewers.caddy:/etc/caddy/viewers.caddy:ro
+      - ./state/streamers.caddy:/etc/caddy/streamers.caddy:ro
       - ./site:/srv:ro
-      - caddy_data:/data
-      - caddy_config:/config
 
-volumes:
-  caddy_data:
-  caddy_config:
+  cloudflared:
+    <<: *hardening
+    image: cloudflare/cloudflared:2026.11.2
+    command: ["tunnel", "--no-autoupdate", "--config", "/etc/cloudflared/config.yml", "run"]
+    volumes:
+      - ./state/cloudflared:/etc/cloudflared:ro

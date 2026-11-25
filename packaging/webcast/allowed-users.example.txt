@@ -1,0 +1,11 @@
+# Who may use the server. Copy to allowed-users.txt (git-ignored) and edit.
+# One person per line: <email> <role>
+#   streamer  may go live AND watch
+#   viewer    may watch
+# Emails must be lowercase and match the address they log in to Cloudflare with.
+# This is the single list: cloudflare-sync.sh copies it into the Cloudflare Access
+# policies, and setup.sh enforces it again on the server.
+
+you@example.com       streamer
+friend1@example.com   viewer
+friend2@example.com   viewer

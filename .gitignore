@@ -4,3 +4,7 @@
 dist/
 __pycache__/
 packaging/webcast/mediamtx.yml
+packaging/webcast/state/
+packaging/webcast/webcast.env
+packaging/webcast/allowed-users.txt
+packaging/webcast/tunnel.json
