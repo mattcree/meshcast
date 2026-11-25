@@ -7,12 +7,19 @@
 # ../webcast/allowed-users.txt (the single list of people). Refuses to deploy
 # unless the tests and lints pass. Uploads the Realtime app token from
 # ~/.config/webcast/realtime-app-token as a Worker secret (never printed).
+#
+# Wrangler authenticates with the scoped API token in
+# ~/.config/webcast/cloudflare-token (the same one cloudflare-sync.sh uses; it
+# additionally needs Account · Workers Scripts: Edit and Zone · Workers Routes:
+# Edit). A saved `wrangler login` is never used: it is far broader than needed.
 set -euo pipefail
 cd "$(dirname "$0")"
 umask 077
 
 CONF=../webcast
 TOKEN_FILE=${REALTIME_TOKEN_FILE:-$HOME/.config/webcast/realtime-app-token}
+CF_TOKEN_FILE=${CF_TOKEN_FILE:-$HOME/.config/webcast/cloudflare-token}
+API=https://api.cloudflare.com/client/v4
 WRANGLER=(npx --yes wrangler@4.168.0)
 
 die() { echo "error: $*" >&2; exit 1; }
@@ -32,6 +39,24 @@ host_re='^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$'
 [[ ${REALTIME_APP_ID:-} =~ ^[0-9a-f]{32}$ ]] || die "REALTIME_APP_ID missing/invalid in webcast.env"
 [[ -f $TOKEN_FILE ]] || die "no Realtime app token at $TOKEN_FILE"
 [[ $(stat -c %a "$TOKEN_FILE") =~ ^[46]00$ ]] || die "$TOKEN_FILE must be mode 600"
+[[ -s $CF_TOKEN_FILE ]] || die "no Cloudflare API token at $CF_TOKEN_FILE"
+[[ $(stat -c %a "$CF_TOKEN_FILE") =~ ^[46]00$ ]] || die "$CF_TOKEN_FILE must be mode 600"
+[[ -n $(tr -d '[:space:]' <"$CF_TOKEN_FILE") ]] || die "$CF_TOKEN_FILE is empty"
+
+# The account is the one that owns the zone, looked up with the scoped token.
+# The token goes in a header file, never on curl's command line.
+apex=${VIEWER_HOST#*.}
+[[ ${STREAMER_HOST#*.} == "$apex" ]] || die "both hostnames must be directly under the same domain"
+ACCOUNT_ID=$(curl -sS -H @<(printf 'Authorization: Bearer %s\n' "$(tr -d '[:space:]' <"$CF_TOKEN_FILE")") \
+	"$API/zones?name=$apex" | jq -r '.result[0].account.id // empty') || die "zone lookup failed"
+[[ $ACCOUNT_ID =~ ^[0-9a-f]{32}$ ]] || die "zone $apex not found with the token in $CF_TOKEN_FILE"
+
+# Every wrangler call goes through here. The token is set only in wrangler's
+# environment, and always set, so wrangler can never fall back to a saved login.
+wr() {
+	CLOUDFLARE_API_TOKEN=$(tr -d '[:space:]' <"$CF_TOKEN_FILE") CLOUDFLARE_ACCOUNT_ID=$ACCOUNT_ID \
+		"${WRANGLER[@]}" "$@"
+}
 
 # allowed-users.txt → {"email":"role"}; same strict rules as everywhere else.
 email_re='^[a-z0-9._%+-]+@[a-z0-9-]+(\.[a-z0-9-]+)+$'
@@ -83,11 +108,11 @@ assert not re.search(r"@[A-Z_]+@", s), "unfilled placeholder"
 print(s, end="")
 PY
 say "Deploying"
-"${WRANGLER[@]}" deploy
+wr deploy
 
-if ! "${WRANGLER[@]}" secret list 2>/dev/null | grep -q '"REALTIME_APP_TOKEN"'; then
+if ! wr secret list 2>/dev/null | grep -q '"REALTIME_APP_TOKEN"'; then
 	say "Uploading the Realtime app token as a Worker secret"
-	tr -d '[:space:]' <"$TOKEN_FILE" | "${WRANGLER[@]}" secret put REALTIME_APP_TOKEN >/dev/null
+	tr -d '[:space:]' <"$TOKEN_FILE" | wr secret put REALTIME_APP_TOKEN >/dev/null
 fi
 
 cat <<EOF
