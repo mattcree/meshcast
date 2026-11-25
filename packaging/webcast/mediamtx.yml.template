@@ -1,0 +1,51 @@
+# MediaMTX config for browser screen sharing. setup.sh fills the @PLACEHOLDERS@
+# and writes mediamtx.yml. Any key not listed here keeps MediaMTX's default
+# (reference: https://github.com/bluenviron/mediamtx/blob/v1.21.4/mediamtx.yml).
+
+logLevel: info
+
+# ---- Auth: only the streamer may publish; anyone with the link may watch. ----
+# The default config lets *anyone* publish — this block replaces it.
+authMethod: internal
+authInternalUsers:
+  - user: "@PUBLISH_USER@"
+    pass: "@PUBLISH_PASS_HASH@"
+    ips: []
+    permissions:
+      - action: publish
+        path: live
+  - user: any
+    pass:
+    ips: []
+    permissions:
+      - action: read
+        path: live
+
+# ---- Only WebRTC is used. Everything else off (fewer open ports, less surface). ----
+rtsp: false
+rtmp: false
+hls: false
+srt: false
+moq: false
+api: false
+metrics: false
+pprof: false
+playback: false
+
+# ---- WebRTC ----
+webrtc: true
+# Pages + WHIP/WHEP handshake: local only, Caddy terminates TLS in front.
+webrtcAddress: 127.0.0.1:8889
+webrtcEncryption: false
+webrtcTrustedProxies: ["127.0.0.1"]
+# Media: one fixed UDP port, opened in the Oracle security list + host firewall.
+webrtcLocalUDPAddress: :8189
+webrtcLocalTCPAddress: ""
+# The VM only sees its private 10.x address (Oracle does 1:1 NAT), so don't
+# advertise interface IPs; advertise the public IP instead.
+webrtcIPsFromInterfaces: false
+webrtcAdditionalHosts: ["@PUBLIC_IP@"]
+
+# ---- Paths: a single stream called "live". Other names are rejected. ----
+paths:
+  live:

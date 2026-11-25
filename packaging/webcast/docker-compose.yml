@@ -1,0 +1,28 @@
+# Browser-to-browser screen sharing: MediaMTX (WebRTC fan-out) behind Caddy (HTTPS).
+# Generated config lives next to this file; run ./setup.sh rather than editing by hand.
+#
+# Both containers use host networking: WebRTC media is UDP on a fixed port and
+# Docker's NAT only gets in the way. MediaMTX's HTTP listener binds to 127.0.0.1
+# so only Caddy (TLS) is reachable from outside.
+services:
+  mediamtx:
+    image: bluenviron/mediamtx:1.21.4
+    restart: unless-stopped
+    network_mode: host
+    volumes:
+      - ./mediamtx.yml:/mediamtx.yml:ro
+
+  caddy:
+    image: caddy:2
+    restart: unless-stopped
+    network_mode: host
+    env_file: .env
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./site:/srv:ro
+      - caddy_data:/data
+      - caddy_config:/config
+
+volumes:
+  caddy_data:
+  caddy_config:

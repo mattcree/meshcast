@@ -1,0 +1,217 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Go live</title>
+<!-- WHIP client shipped by MediaMTX itself, so it always matches the server version. -->
+<script defer src="/live/publisher.js"></script>
+<style>
+  :root { color-scheme: dark; --bg:#0f1115; --panel:#181b22; --line:#2a2f3a; --text:#e8eaf0; --dim:#9aa0ad; --live:#e5484d; --ok:#3dd68c; --warn:#f5a524; }
+  * { box-sizing: border-box; }
+  body { margin:0; min-height:100vh; display:grid; place-items:center; background:var(--bg); color:var(--text);
+         font: 15px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  main { width:min(720px, 92vw); display:grid; gap:16px; }
+  h1 { margin:0; font-size:22px; font-weight:600; display:flex; align-items:center; gap:10px; }
+  .dot { width:10px; height:10px; border-radius:50%; background:var(--dim); }
+  .dot.live { background:var(--live); box-shadow:0 0 0 4px rgb(229 72 77 / .25); }
+  .panel { background:var(--panel); border:1px solid var(--line); border-radius:12px; padding:16px; display:grid; gap:12px; }
+  label { display:grid; gap:4px; color:var(--dim); font-size:13px; }
+  input { font:inherit; color:var(--text); background:var(--bg); border:1px solid var(--line); border-radius:8px; padding:9px 11px; }
+  .row { display:flex; gap:10px; align-items:center; flex-wrap:wrap; }
+  .row > label { flex:1; min-width:160px; }
+  button { font:inherit; font-weight:600; border:0; border-radius:10px; padding:12px 18px; cursor:pointer; }
+  #go { background:var(--live); color:#fff; font-size:17px; padding:14px 22px; }
+  #stop { background:#2a2f3a; color:var(--text); }
+  #copy { background:#2a2f3a; color:var(--text); padding:9px 14px; }
+  button:disabled { opacity:.5; cursor:default; }
+  video { width:100%; aspect-ratio:16/9; background:#000; border-radius:12px; border:1px solid var(--line); }
+  #status { color:var(--dim); min-height:1.5em; }
+  #status.ok { color:var(--ok); } #status.err { color:var(--live); }
+  #note { color:var(--warn); font-size:14px; }
+  #loginErr { color:var(--live); font-size:14px; }
+  code { background:var(--bg); border:1px solid var(--line); border-radius:6px; padding:6px 9px; flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .hint { color:var(--dim); font-size:13px; margin:0; }
+  [hidden] { display:none !important; }
+</style>
+</head>
+<body>
+<main>
+  <h1><span class="dot" id="dot"></span><span id="title">Go live</span></h1>
+
+  <form class="panel" id="login" autocomplete="on">
+    <div class="row">
+      <label>Username <input id="user" name="username" autocomplete="username" required></label>
+      <label>Password <input id="pass" name="password" type="password" autocomplete="current-password" required></label>
+    </div>
+    <div class="row">
+      <button id="go" type="submit">Go live</button>
+      <p class="hint">Then pick a window, or a tab / entire screen with “Share audio” ticked for sound.<br>
+        Sends 1080p · 60 fps · H.264 · ~8 Mbit/s · full-quality stereo audio.</p>
+    </div>
+    <div id="loginErr" role="alert" hidden></div>
+  </form>
+
+  <div class="panel" id="live" hidden>
+    <video id="preview" muted autoplay playsinline></video>
+    <div id="status"></div>
+    <div id="note" hidden></div>
+    <div class="row">
+      <code id="link"></code>
+      <button id="copy" type="button">Copy watch link</button>
+      <button id="stop" type="button">Stop</button>
+    </div>
+  </div>
+</main>
+
+<script>
+"use strict";
+// Fixed settings for games and video; nothing to tweak.
+const VIDEO_BITRATE_KBPS = 8000;
+const AUDIO_BITRATE_KBPS = 128;
+const PATH = "live";
+
+const $ = (id) => document.getElementById(id);
+const watchUrl = new URL("/", location.href).href;
+let publisher = null;
+let stream = null;
+
+$("user").value = localStorage.getItem("webcast.user") || "";
+$("pass").value = localStorage.getItem("webcast.pass") || "";
+$("link").textContent = watchUrl;
+
+function setStatus(text, cls = "") {
+  $("status").textContent = text;
+  $("status").className = cls;
+}
+
+function pickVideoCodec() {
+  // H.264 plays everywhere (incl. Safari/iPhone); VP8 is the universal fallback.
+  const caps = (RTCRtpSender.getCapabilities && RTCRtpSender.getCapabilities("video")) || { codecs: [] };
+  const has = (name) => caps.codecs.some((c) => c.mimeType.toLowerCase() === "video/" + name);
+  return has("h264") ? "h264/90000" : "vp8/90000";
+}
+
+function stop() {
+  if (publisher) { publisher.close(); publisher = null; }
+  if (stream) { stream.getTracks().forEach((t) => t.stop()); stream = null; }
+  $("preview").srcObject = null;
+  $("live").hidden = true;
+  $("login").hidden = false;
+  $("dot").className = "dot";
+  $("title").textContent = "Go live";
+  document.title = "Go live";
+}
+
+async function goLive(ev) {
+  ev.preventDefault();
+  const user = $("user").value.trim();
+  const pass = $("pass").value;
+  $("go").disabled = true;
+
+  try {
+    stream = await navigator.mediaDevices.getDisplayMedia({
+      video: { width: { ideal: 1920 }, height: { ideal: 1080 }, frameRate: { ideal: 60, max: 60 } },
+      // Game/video audio: no voice processing.
+      audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false },
+      systemAudio: "include",       // Chrome: offer "Share system audio" for screens
+      surfaceSwitching: "include",  // Chrome: "Share this tab instead" button
+      selfBrowserSurface: "exclude",
+    });
+  } catch (err) {
+    $("go").disabled = false;
+    showLoginError(describeCaptureError(err));
+    return;
+  }
+  showLoginError("");
+
+  const [videoTrack] = stream.getVideoTracks();
+  // Prefer smooth motion over sharp stills when bandwidth is tight.
+  if ("contentHint" in videoTrack) videoTrack.contentHint = "motion";
+  videoTrack.addEventListener("ended", stop); // browser's own "Stop sharing" bar
+
+  const hasAudio = stream.getAudioTracks().length > 0;
+  $("note").hidden = hasAudio;
+  $("note").textContent = hasAudio ? "" :
+    "No sound is being shared. For sound: Stop, Go live again, and pick a tab or the entire screen with “Share audio” ticked. " +
+    "(Firefox and sharing a single window can't capture sound.)";
+
+  $("login").hidden = true;
+  $("live").hidden = false;
+  $("go").disabled = false;
+  $("preview").srcObject = stream;
+  setStatus("Connecting…");
+
+  publisher = new MediaMTXWebRTCPublisher({
+    url: new URL(`/${PATH}/whip`, location.href).href,
+    user, pass,
+    stream,
+    videoCodec: pickVideoCodec(),
+    videoBitrate: VIDEO_BITRATE_KBPS,
+    audioCodec: "opus/48000",
+    audioBitrate: AUDIO_BITRATE_KBPS,
+    audioVoice: false,
+    onError: (err) => {
+      if (/\b401\b|auth/i.test(String(err))) { // publisher.js reports "bad status code 401"
+        stop();
+        localStorage.removeItem("webcast.pass");
+        alertLogin("Wrong username or password.");
+        return;
+      }
+      setStatus(`${err} — retrying…`, "err");
+      $("dot").className = "dot";
+    },
+    onConnected: () => {
+      localStorage.setItem("webcast.user", user);
+      localStorage.setItem("webcast.pass", pass);
+      setStatus(`Live${hasAudio ? " with sound" : " (no sound)"} — share the watch link.`, "ok");
+      $("dot").className = "dot live";
+      $("title").textContent = "You're live";
+      document.title = "🔴 Live";
+    },
+  });
+}
+
+function describeCaptureError(err) {
+  const name = err && err.name;
+  const msg = String((err && err.message) || err);
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getDisplayMedia) {
+    return "This browser can't share the screen. Use Chrome, Edge or Firefox on a computer.";
+  }
+  if (name === "NotAllowedError" && /system/i.test(msg)) {
+    return "Your computer blocked screen sharing. On Linux, approve the system “Share screen” dialog; " +
+      "on macOS, allow your browser under System Settings → Privacy & Security → Screen Recording, then restart the browser.";
+  }
+  if (name === "NotAllowedError") {
+    return "Screen sharing was cancelled or blocked. Click Go live to try again. " +
+      "If no picker appears, click the icon left of the address bar → reset/allow permissions for this site, then reload.";
+  }
+  if (name === "NotFoundError" || name === "NotReadableError" || name === "AbortError") {
+    return `Couldn't capture the screen (${name}). Close other screen-sharing apps and try again.`;
+  }
+  return `Couldn't start screen sharing: ${msg}`;
+}
+
+function showLoginError(text) {
+  $("loginErr").textContent = text;
+  $("loginErr").hidden = !text;
+}
+
+function alertLogin(msg) {
+  $("pass").value = "";
+  $("pass").setCustomValidity(msg);
+  $("pass").reportValidity();
+  $("pass").addEventListener("input", () => $("pass").setCustomValidity(""), { once: true });
+}
+
+$("login").addEventListener("submit", goLive);
+$("stop").addEventListener("click", stop);
+$("copy").addEventListener("click", async () => {
+  await navigator.clipboard.writeText(watchUrl);
+  $("copy").textContent = "Copied";
+  setTimeout(() => ($("copy").textContent = "Copy watch link"), 1500);
+});
+window.addEventListener("beforeunload", () => publisher && publisher.close());
+</script>
+</body>
+</html>

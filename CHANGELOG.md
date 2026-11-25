@@ -4,6 +4,9 @@ All notable changes to Meshcast. Format follows [Keep a Changelog](https://keepa
 
 ## [Unreleased]
 
+### Added
+- `packaging/webcast/`: experimental zero-install alternative — share a window from Chrome to a self-hosted MediaMTX (WebRTC/WHIP) behind Caddy, friends watch an https link in any browser. Publish is password-protected, watching is open. Setup script + guide targeting Oracle Cloud Always Free (Ubuntu ARM). One-button `/go` page with fixed game/video settings (1080p60 H.264 ~8 Mbit/s, stereo audio without voice processing) and clear errors when sharing is blocked.
+
 ## [0.7.0] - 2026-08-23
 
 Production-hardening release: a six-lens review (security, reliability, operability, performance, UX, code quality) drove batches A–D plus supply-chain fixes — see `docs/HARDENING-PLAN.md`. Highlights: the daemon now re-joins the bot after any disconnect (was "Waiting for bot…" forever), the pairing PIN oracle and reusable control token are closed, streams use hardware H.264 when available, there are real log files, and the stream card / consent dialog are much clearer. Pairing needs both sides ≥ 0.5; steady-state signalling stays compatible one minor version back.

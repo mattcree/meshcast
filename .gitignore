@@ -3,3 +3,4 @@
 *.log
 dist/
 __pycache__/
+packaging/webcast/mediamtx.yml

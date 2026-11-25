@@ -6,6 +6,11 @@ Single source of truth for "what's next". Keep it short and current: when you pi
 
 Legend: **P1** needed for a smooth v1 experience · **P2** valuable · **P3** nice to have / research.
 
+## Browser-only experiment (`packaging/webcast/`)
+
+- [ ] **P1 — Field-test webcast**: deploy on Oracle Always Free, publish a window from Chrome on Bluefin at 1080p60 H264 ~8 Mbit/s, watch from 2–3 friends (incl. Windows + phone). Record latency, quality, CPU, and whether game audio comes through. Decides whether the iroh-live daemon path stays.
+- [ ] **P2 — If webcast wins**: `/stream` in the bot posts an https Watch link to the webcast server (no pairing/daemon); per-user stream paths + publish tokens instead of one shared `live` path.
+
 ## Release readiness (v0.5.x)
 
 - [ ] **P1 — Field-test v0.5.0 end to end** with the homelab bot updated (`deploy-bot.sh --update`): `/link` from a fresh config, `/stream` 720p30 and 1080p60, Watch from a second machine, Stop from Discord / app / tray, daemon SIGTERM mid-stream, bot restart mid-stream. Record results in the v0.5.1 changelog.

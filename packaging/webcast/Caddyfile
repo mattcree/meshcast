@@ -1,0 +1,19 @@
+# HTTPS (automatic Let's Encrypt cert) in front of MediaMTX's WebRTC pages and
+# WHIP/WHEP endpoints. Media itself bypasses Caddy (UDP 8189 straight to MediaMTX).
+{$DOMAIN} {
+	encode gzip
+
+	# Bare domain → the watch page, so the link you share can be just https://<domain>
+	redir / /live/ 302
+	redir /go /go/ 302
+
+	# One-button "Go live" page (fixed settings for games/video).
+	handle /go/* {
+		root * /srv
+		file_server
+	}
+
+	handle {
+		reverse_proxy 127.0.0.1:8889
+	}
+}
