@@ -31,7 +31,7 @@ The values are in `wrangler.toml.template`; change them there and redeploy.
 
 ## Setup
 
-You need a Cloudflare account with the domain on it, Zero Trust enabled (Free plan), and a Realtime SFU app.
+You need a Cloudflare account with the domain on it, Zero Trust enabled (Free plan), and a Realtime SFU app. Add **One-time PIN** under Zero Trust, Integrations, Identity providers, so friends can log in with a code emailed to them and need no account of any kind.
 
 1. In `../webcast/`, copy `webcast.env.example` to `webcast.env` and `allowed-users.example.txt` to `allowed-users.txt`. Set `VIEWER_HOST`, `STREAMER_HOST` and `REALTIME_APP_ID`, and list the people.
 2. Create a scoped API token (permissions are listed in the header of `../webcast/cloudflare-sync.sh`) and save it to `~/.config/webcast/cloudflare-token`, mode 600.

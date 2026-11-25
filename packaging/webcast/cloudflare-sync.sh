@@ -7,7 +7,11 @@
 #
 # Reads webcast.env (VIEWER_HOST, STREAMER_HOST) and allowed-users.txt, then:
 #   1. Access policies "webcast-viewers" / "webcast-streamers" = emails from allowed-users.txt
-#   2. Access applications for the two hostnames (24 h sessions) using those policies
+#   2. Access applications for the two hostnames (24 h sessions) using those policies.
+#      If the team has the One-time PIN login method (Zero Trust → Integrations →
+#      Identity providers), the apps accept only that and skip the method picker:
+#      friends type their email and get a code, no account needed. Cloudflare only
+#      sends a code to an email the policy allows.
 #   3. Writes CF_TEAM, VIEWER_AUD, STREAMER_AUD back into webcast.env
 #   4. Only with --with-tunnel (the self-hosted MediaMTX setup in this folder):
 #      a Cloudflare Tunnel "webcast" (created once; its credential is written to
@@ -131,11 +135,22 @@ VIEWER_POLICY=$(upsert_policy webcast-viewers "${viewers[@]}")
 STREAMER_POLICY=$(upsert_policy webcast-streamers "${streamers[@]}")
 
 # ---------------------------------------------------------------- applications
+# Email-code login, if the team has it. The token can read login methods but not add them.
+OTP_IDP=$(cf GET "/accounts/$ACCOUNT_ID/access/identity_providers" | jq -r '[.[] | select(.type == "onetimepin")][0].id // empty')
+if [[ -n $OTP_IDP ]]; then
+	idps=$(jq -nc --arg i "$OTP_IDP" '[$i]')
+	say "Login method: email one-time PIN only"
+else
+	idps='[]'
+	say "Login method: every method the team has (One-time PIN is not enabled)"
+fi
+
 upsert_app() { # name domain policy-id → prints AUD
 	local name=$1 domain=$2 policy=$3 id body
-	body=$(jq -nc --arg n "$name" --arg d "$domain" --arg p "$policy" '{
+	body=$(jq -nc --arg n "$name" --arg d "$domain" --arg p "$policy" --argjson idps "$idps" '{
 		name: $n, domain: $d, type: "self_hosted", session_duration: "24h",
-		app_launcher_visible: false, auto_redirect_to_identity: false,
+		app_launcher_visible: false,
+		allowed_idps: $idps, auto_redirect_to_identity: ($idps | length == 1),
 		http_only_cookie_attribute: true, same_site_cookie_attribute: "lax",
 		enable_binding_cookie: false,
 		policies: [{id: $p, precedence: 1}]
