@@ -689,9 +689,8 @@ impl Broadcast {
         Ok(st)
     }
 
-    /// End of an operation: persist what changed since `loaded`, drop the
-    /// screenshots of streams that ended, and keep the safety timer running.
-    async fn finish(&self, loaded: &policy::State, st: &policy::State) -> Result<()> {
+    /// Persist what changed since `loaded` and drop the screenshots of streams that ended.
+    async fn persist(&self, loaded: &policy::State, st: &policy::State) -> Result<()> {
         if st.needs_saving(loaded) {
             self.save(st).await?;
         }
@@ -702,6 +701,12 @@ impl Broadcast {
         {
             self.state.storage().delete(&thumb_key(id)).await?;
         }
+        Ok(())
+    }
+
+    /// End of an operation: persist, and make sure the safety timer is running.
+    async fn finish(&self, loaded: &policy::State, st: &policy::State) -> Result<()> {
+        self.persist(loaded, st).await?;
         if st.needs_tick() {
             self.ensure_alarm().await?;
         }
@@ -967,7 +972,12 @@ impl DurableObject for Broadcast {
         let loaded = st.clone();
         st.tick(now_ms(), &cfg);
         self.drain_closing(&mut st).await;
-        self.finish(&loaded, &st).await?;
+        self.persist(&loaded, &st).await?;
+        if st.needs_tick() {
+            // Re-armed unconditionally: the timer must never depend on what
+            // get_alarm reports from inside its own handler.
+            self.state.storage().set_alarm(TICK_MS).await?;
+        }
         Response::ok("ok")
     }
 }

@@ -42,7 +42,7 @@ The values are in `wrangler.toml.template`; change them there and redeploy.
 
 The Worker stays on the free plan, which has daily caps (reset at 00:00 UTC): 100,000 requests and 100,000 storage rows written. Each open page makes three requests a minute, plus one per unplayed tile for its screenshot. A heavy evening (four streams, five watch pages, five hours) is roughly 26,000 requests and 13,000 writes. An idle watch page left open all day is about 4,300 requests and no writes.
 
-If a cap were ever hit, requests or writes fail until the reset. Heartbeats then stop being recorded, so the pages stop themselves within a minute and the Worker's timer force-closes whatever is left. Nothing keeps streaming unmetered.
+If a cap were ever hit, requests or writes fail until the reset. The design intent is that this fails closed: heartbeats stop being recorded, so the pages stop themselves within a minute and the Worker's timer force-closes whatever is left. That has not been tested, and Cloudflare's documentation does not say how timers behave at the cap.
 
 ## Setup
 
@@ -79,7 +79,12 @@ Layout: `src/policy.rs` is the pure state machine, `src/ledger.rs` the usage acc
 ## What has been verified
 
 - Locally against the real SFU: publish and watch with sound, every refusal path, and server cut-off of a silent viewer and of a hung streamer (single-stream version).
-- Locally against the real SFU, with synthetic video: two streams at once in the grid, both playing side by side, pause freeing its slot on the server, one stream ending without disturbing the other, screenshots (also while the streamer's tab is in the background) and their refusal paths.
+- Locally against the real SFU, with synthetic video: two streams at once in the grid, both playing side by side, pause freeing its slot on the server, one stream ending without disturbing the other, screenshots (also while the streamer's tab is in the background) and their refusal paths, playback with a (silent) audio track, and the server cutting a stream and its feed about 70 seconds after both pages lost contact, with nothing else calling the Worker.
 - The upgrade from the single-stream version, against real local storage holding a live stream and viewer: the ledger carried over and both old sessions were closed.
 - Deployed (single-stream version): unauthenticated requests of any kind are redirected to the Access login, the `workers.dev` address is off, a real Access login reaches both pages, and the off switch makes the Worker unreachable.
-- Not yet: the multi-stream version deployed, a real stream over the internet with friends, a viewer-only account refused on the go-live host in production, a budget stop with live media, and game audio from Chrome on Linux.
+- Not yet: the multi-stream version deployed, a real stream over the internet with friends, a viewer-only account refused on the go-live host in production, a budget stop with live media, game audio from Chrome on Linux, and screenshots from a real screen capture (only a synthetic one so far).
+
+## Known problems
+
+- If a stream's audio track carries no packets at all, the SFU refuses to hand it to viewers (`empty_track_error`) and Play fails with a server error. Seen locally with a synthetic audio source that never started. Whether real shared audio does this during silence is untested.
+- Someone who is live with system audio shared and also plays a friend's tile with sound sends that friend's sound back out on their own stream; two people doing this to each other makes a loop. Mute the tiles you play while you are live.
