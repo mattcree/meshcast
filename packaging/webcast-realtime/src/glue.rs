@@ -194,6 +194,7 @@ async fn handle(mut req: Request, env: &Env) -> Result<Response> {
     if req.method() == Method::Get && path == "/api/status" {
         let (mut v, _) = call_do(env, "status", json!({ "email": email })).await?;
         v["watch_url"] = json!(format!("https://{}/", var(env, "VIEWER_HOST")?));
+        v["golive_url"] = json!(format!("https://{}/", var(env, "STREAMER_HOST")?));
         return json_resp(&v, 200);
     }
 
@@ -230,8 +231,19 @@ async fn handle(mut req: Request, env: &Env) -> Result<Response> {
         ("watch", "/api/leave") => "leave",
         _ => return text("Not found", 404),
     };
-    if matches!(op, "heartbeat" | "answer" | "leave") && !valid_session_id(body.get("session_id")) {
+    if op == "answer" && !valid_session_id(body.get("session_id")) {
         return json_resp(&json!({ "error": "bad request" }), 400);
+    }
+    // One call covers every feed a page has.
+    if matches!(op, "heartbeat" | "leave") {
+        let ids = body.get("session_ids").and_then(Value::as_array);
+        let ok = ids.is_some_and(|a| {
+            (1..=MAX_SESSIONS_PER_CALL).contains(&a.len())
+                && a.iter().all(|v| valid_session_id(Some(v)))
+        });
+        if !ok {
+            return json_resp(&json!({ "error": "bad request" }), 400);
+        }
     }
     if op == "watch" && !valid_stream_id(body.get("stream")) {
         return json_resp(&json!({ "error": "bad request" }), 400);
@@ -245,6 +257,8 @@ async fn handle(mut req: Request, env: &Env) -> Result<Response> {
 fn log_reject(site: &Site, e: &AuthError) {
     console_log!("auth rejected on {}: {e}", site.kind);
 }
+
+const MAX_SESSIONS_PER_CALL: usize = 16;
 
 fn valid_session_id(v: Option<&Value>) -> bool {
     v.and_then(Value::as_str).is_some_and(|s| {
@@ -547,6 +561,12 @@ struct SessionBody {
 }
 
 #[derive(Deserialize)]
+struct SessionsBody {
+    email: String,
+    session_ids: Vec<String>,
+}
+
+#[derive(Deserialize)]
 struct EmailBody {
     email: String,
 }
@@ -683,16 +703,23 @@ impl Broadcast {
                 Response::from_json(&json!({ "ok": true }))
             }
             "leave" => {
-                let b: SessionBody = serde_json::from_str(body)?;
-                st.leave(&b.email, &b.session_id, now_ms(), &cfg);
+                let b: SessionsBody = serde_json::from_str(body)?;
+                for sid in &b.session_ids {
+                    st.leave(&b.email, sid, now_ms(), &cfg);
+                }
                 self.drain_closing(&mut st).await;
                 Response::from_json(&json!({ "ok": true }))
             }
             "heartbeat" => {
-                let b: SessionBody = serde_json::from_str(body)?;
-                let alive = st.heartbeat(&b.email, &b.session_id, now_ms(), &cfg);
-                let mut v = serde_json::to_value(st.status(now_ms(), &cfg, Some(&b.email)))?;
-                v["ended"] = json!(!alive);
+                let b: SessionsBody = serde_json::from_str(body)?;
+                let now = now_ms();
+                let alive: Vec<&String> = b
+                    .session_ids
+                    .iter()
+                    .filter(|sid| st.heartbeat(&b.email, sid, now, &cfg))
+                    .collect();
+                let mut v = serde_json::to_value(st.status(now, &cfg, Some(&b.email)))?;
+                v["alive"] = json!(alive);
                 Response::from_json(&v)
             }
             _ => return Response::error("Not found", 404),

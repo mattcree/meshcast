@@ -7,6 +7,8 @@
 //   http://watch.localhost:9080   → watch site as VIEWER_EMAIL     (viewer app aud)
 //   http://watch.localhost:9082   → watch site as a stranger (not on the list)
 //   http://golive.localhost:9083  → go-live site with a *viewer-app* token (wrong aud)
+//   http://golive.localhost:9084  → go-live site as STREAMER2_EMAIL  (a second streamer)
+//   http://watch.localhost:9085   → watch site as STREAMER_EMAIL     (a streamer watching)
 //
 // The Worker under test is configured with TEAM_DOMAIN=http://127.0.0.1:9999 and
 // these AUDs only by dev.sh; production config never trusts this issuer.
@@ -18,6 +20,7 @@ const TEAM = "http://127.0.0.1:9999";
 const UPSTREAM = { host: "127.0.0.1", port: 8787 };
 const AUD = { viewer: "d".repeat(64), streamer: "e".repeat(64) };
 const STREAMER_EMAIL = process.env.STREAMER_EMAIL || "streamer@example.com";
+const STREAMER2_EMAIL = process.env.STREAMER2_EMAIL || "second.streamer@example.com";
 const VIEWER_EMAIL = process.env.VIEWER_EMAIL || "viewer@example.com";
 
 const { publicKey, privateKey } = crypto.generateKeyPairSync("rsa", { modulusLength: 2048 });
@@ -62,4 +65,6 @@ proxy(9081, STREAMER_EMAIL, AUD.streamer);
 proxy(9080, VIEWER_EMAIL, AUD.viewer);
 proxy(9082, "stranger@example.com", AUD.viewer);
 proxy(9083, VIEWER_EMAIL, AUD.viewer); // used against the go-live host: wrong audience
+proxy(9084, STREAMER2_EMAIL, AUD.streamer);
+proxy(9085, STREAMER_EMAIL, AUD.viewer);
 console.log(`fake Access up: streamer=${STREAMER_EMAIL} viewer=${VIEWER_EMAIL}`);

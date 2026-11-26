@@ -164,8 +164,10 @@ async function heartbeat() {
   if (!sessionId) return;
   if (Date.now() >= endsAt) return stop("Maximum stream length reached.");
   try {
-    const s = await api("/api/heartbeat", { session_id: sessionId });
-    if (s.ended) return stop(`Stream ended: ${s.stops[streamId] || "stopped by the server"}.`);
+    const sid = sessionId;
+    const s = await api("/api/heartbeat", { session_ids: [sid] });
+    if (sessionId !== sid) return;
+    if (!s.alive.includes(sid)) return stop(`Stream ended: ${s.stops[streamId] || "stopped by the server"}.`);
     const mins = Math.max(0, Math.round((endsAt - Date.now()) / 60000));
     const mine = s.streams.find((x) => x.mine);
     setStatus(`Live${$("note").hidden ? " with sound" : " (no sound)"} · ${mine ? mine.viewers : 0} watching · auto-stops in ${mins} min`, "ok");

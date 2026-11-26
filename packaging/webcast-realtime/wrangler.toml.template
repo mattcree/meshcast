@@ -12,6 +12,7 @@ preview_urls = false
 
 [build]
 command = "cargo install -q worker-build@0.9.0 && worker-build --release"
+watch_dir = ["src", "pages"] # wrangler dev: the pages are compiled into the Worker
 
 [[durable_objects.bindings]]
 name = "BROADCAST"

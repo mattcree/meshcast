@@ -14,7 +14,7 @@ TOKEN_FILE=${REALTIME_TOKEN_FILE:-$HOME/.config/webcast/realtime-app-token}
 APP_ID=${REALTIME_APP_ID:-dev-no-app}
 
 # Dev identities and AUDs must match dev/fake-access.mjs.
-ALLOWED='{"streamer@example.com":"streamer","viewer@example.com":"viewer"}'
+ALLOWED='{"streamer@example.com":"streamer","second.streamer@example.com":"streamer","viewer@example.com":"viewer"}'
 sed -e "s|@TEAM_DOMAIN@|http://127.0.0.1:9999|" \
 	-e "s|@VIEWER_HOST@|watch.localhost|" \
 	-e "s|@STREAMER_HOST@|golive.localhost|" \

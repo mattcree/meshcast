@@ -7,36 +7,50 @@
 <style>
   :root { color-scheme: dark; --bg:#0b0c0f; --panel:#15171d; --line:#262a33; --text:#e8eaf0; --dim:#9aa0ad; --live:#e5484d; }
   * { box-sizing: border-box; }
-  body { margin:0; min-height:100vh; display:grid; place-items:center; background:var(--bg); color:var(--text);
+  body { margin:0; min-height:100vh; background:var(--bg); color:var(--text);
          font: 15px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; }
-  main { width:min(1280px, 96vw); display:grid; gap:12px; }
-  video { width:100%; aspect-ratio:16/9; background:#000; border-radius:12px; }
-  .bar { display:flex; gap:12px; align-items:center; flex-wrap:wrap; }
+  main { width:min(1600px, 96vw); margin:0 auto; padding:20px 0 28px; display:grid; gap:16px; }
+  header, footer { display:flex; gap:12px; align-items:center; flex-wrap:wrap; }
+  h1 { margin:0; font-size:20px; font-weight:600; }
   .dot { width:10px; height:10px; border-radius:50%; background:var(--dim); }
   .dot.live { background:var(--live); }
-  button { font:inherit; font-weight:600; border:0; border-radius:10px; padding:12px 20px; cursor:pointer; background:var(--live); color:#fff; font-size:17px; }
-  button.quiet { background:#2a2f3a; font-size:15px; padding:9px 14px; }
+  .spacer { flex:1; }
+  #grid { display:grid; gap:14px; grid-template-columns:repeat(auto-fill, minmax(min(100%, 380px), 1fr)); }
+  .tile { background:var(--panel); border:1px solid var(--line); border-radius:12px; overflow:hidden; display:grid; }
+  .tile.big { grid-column:1 / -1; }
+  .stage { position:relative; aspect-ratio:16/9; background:#000; display:grid; place-items:center; }
+  .stage video { position:absolute; inset:0; width:100%; height:100%; object-fit:contain; background:#000; }
+  .bar { display:flex; gap:8px; align-items:center; flex-wrap:wrap; padding:10px 12px; }
+  .name { font-weight:600; }
+  .info, .note, #msg, footer { color:var(--dim); }
+  .note { padding:0 12px 10px; font-size:14px; }
+  button { font:inherit; font-weight:600; border:0; border-radius:10px; cursor:pointer; color:#fff; }
+  button.play { position:relative; background:var(--live); font-size:17px; padding:12px 22px; }
+  button.quiet { background:#2a2f3a; font-size:14px; padding:7px 12px; }
   button:disabled { opacity:.5; cursor:default; }
-  #msg { color:var(--dim); }
+  a { color:var(--text); }
+  #empty { color:var(--dim); padding:48px 0; text-align:center; }
   [hidden] { display:none !important; }
 </style>
 </head>
 <body>
 <main>
-  <video id="video" playsinline controls hidden></video>
-  <div class="bar">
+  <header>
     <span class="dot" id="dot"></span>
-    <button id="watch" hidden>Watch with sound</button>
-    <button id="leave" class="quiet" hidden>Leave</button>
-    <button id="full" class="quiet" hidden>Fullscreen</button>
+    <h1>Streams</h1>
     <span id="msg">Checking…</span>
-  </div>
+    <span class="spacer"></span>
+    <a id="golive" hidden>Go live yourself</a>
+  </header>
+  <div id="grid"></div>
+  <div id="empty" hidden>Nobody is live right now. This page checks every 20 seconds.</div>
+  <footer><span id="usage"></span></footer>
 </main>
 <script>
 "use strict";
 const ICE = [{ urls: "stun:stun.cloudflare.com:3478" }];
 const $ = (id) => document.getElementById(id);
-let pc = null, sessionId = null, streamId = null, beat = null, poll = null;
+const tiles = new Map(); // stream id → tile
 
 async function api(path, body) {
   const res = await fetch(path, body === undefined ? { cache: "no-store" } : {
@@ -49,16 +63,49 @@ async function api(path, body) {
 }
 const msg = (t) => ($("msg").textContent = t);
 
-async function check() {
-  try {
-    const s = await api("/api/status");
-    $("dot").className = s.live ? "dot live" : "dot";
-    if (sessionId) return;
-    streamId = s.live ? s.streams[0].id : null;
-    $("watch").hidden = !s.live;
-    msg(s.live ? `${s.streams[0].name} is live · ${s.streams[0].viewers} watching` : "Not live right now. This page checks every 20 seconds.");
-  } catch (e) { msg(e.message); }
+function el(tag, cls, text) {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (text !== undefined) e.textContent = text;
+  return e;
 }
+
+// A tile shows one live stream. Nothing is received (or counted) until Play;
+// Pause ends the feed on the server, it doesn't just freeze the picture.
+function makeTile(id) {
+  const t = { id, pc: null, sessionId: null, busy: false };
+  t.root = el("section", "tile");
+  t.stage = el("div", "stage");
+  t.video = el("video");
+  t.video.playsInline = true;
+  t.video.hidden = true;
+  t.play = el("button", "play", "▶ Play");
+  t.stage.append(t.video, t.play);
+  t.name = el("span", "name");
+  t.info = el("span", "info");
+  t.pause = el("button", "quiet", "Pause");
+  t.sound = el("button", "quiet", "Mute");
+  t.big = el("button", "quiet", "Bigger");
+  t.full = el("button", "quiet", "Fullscreen");
+  t.controls = [t.pause, t.sound, t.big, t.full];
+  t.controls.forEach((b) => (b.hidden = true));
+  const bar = el("div", "bar");
+  bar.append(t.name, t.info, el("span", "spacer"), ...t.controls);
+  t.note = el("div", "note");
+  t.note.hidden = true;
+  t.root.append(t.stage, bar, t.note);
+
+  t.play.addEventListener("click", () => play(t));
+  t.pause.addEventListener("click", () => stopFeed(t, ""));
+  t.sound.addEventListener("click", () => setMuted(t, !t.video.muted));
+  t.big.addEventListener("click", () => setBig(t, !t.root.classList.contains("big")));
+  t.full.addEventListener("click", () => t.stage.requestFullscreen && t.stage.requestFullscreen());
+  return t;
+}
+
+function setNote(t, text) { t.note.textContent = text; t.note.hidden = !text; }
+function setMuted(t, muted) { t.video.muted = muted; t.sound.textContent = muted ? "Unmute" : "Mute"; }
+function setBig(t, big) { t.root.classList.toggle("big", big); t.big.textContent = big ? "Smaller" : "Bigger"; }
 
 const waitIce = (pc) => new Promise((resolve) => {
   if (pc.iceGatheringState === "complete") return resolve();
@@ -66,63 +113,102 @@ const waitIce = (pc) => new Promise((resolve) => {
   pc.addEventListener("icegatheringstatechange", () => { if (pc.iceGatheringState === "complete") { clearTimeout(t); resolve(); } });
 });
 
-async function watch() {
-  $("watch").disabled = true;
-  msg("Connecting…");
+async function play(t) {
+  if (t.busy || t.sessionId) return;
+  t.busy = true;
+  t.play.disabled = true;
+  setNote(t, "Connecting…");
   try {
-    const res = await api("/api/watch", { stream: streamId });
-    sessionId = res.session_id;
-    pc = new RTCPeerConnection({ iceServers: ICE, bundlePolicy: "max-bundle" });
+    const res = await api("/api/watch", { stream: t.id });
+    t.sessionId = res.session_id;
+    const pc = (t.pc = new RTCPeerConnection({ iceServers: ICE, bundlePolicy: "max-bundle" }));
     const ms = new MediaStream();
-    pc.ontrack = (e) => { ms.addTrack(e.track); $("video").srcObject = ms; };
-    pc.onconnectionstatechange = () => { if (pc && pc.connectionState === "failed") leave("Connection lost."); };
+    pc.ontrack = (e) => { ms.addTrack(e.track); t.video.srcObject = ms; };
+    pc.onconnectionstatechange = () => { if (t.pc === pc && pc.connectionState === "failed") stopFeed(t, "Connection lost."); };
     await pc.setRemoteDescription({ type: "offer", sdp: res.offer });
     await pc.setLocalDescription(await pc.createAnswer());
     await waitIce(pc);
-    await api("/api/watch/answer", { session_id: sessionId, sdp: pc.localDescription.sdp });
-    $("video").hidden = false;
-    $("video").muted = false;
-    await $("video").play().catch(() => {});
-    $("watch").hidden = true; $("leave").hidden = false; $("full").hidden = false;
-    msg("Watching");
-    beat = setInterval(heartbeat, 20000);
+    await api("/api/watch/answer", { session_id: t.sessionId, sdp: pc.localDescription.sdp });
+    // Sound comes on unless another stream is already playing with sound.
+    setMuted(t, [...tiles.values()].some((o) => o !== t && o.sessionId && !o.video.muted));
+    t.video.hidden = false;
+    t.play.hidden = true;
+    t.controls.forEach((b) => (b.hidden = false));
+    setNote(t, "");
+    // If the browser won't start it with sound, start it muted rather than frozen.
+    await t.video.play().catch(() => { setMuted(t, true); return t.video.play().catch(() => {}); });
   } catch (e) {
-    leave(e.message);
+    stopFeed(t, e.message);
   } finally {
-    $("watch").disabled = false;
+    t.busy = false;
+    t.play.disabled = false;
   }
 }
 
-async function heartbeat() {
-  if (!sessionId) return;
+// Ends the feed on the server (unless the server already ended it) and resets the tile.
+function stopFeed(t, note, alreadyGone = false) {
+  const sid = t.sessionId;
+  t.sessionId = null;
+  if (sid && !alreadyGone) api("/api/leave", { session_ids: [sid] }).catch(() => {});
+  if (t.pc) { t.pc.close(); t.pc = null; }
+  if (document.fullscreenElement === t.stage) document.exitFullscreen().catch(() => {});
+  t.video.srcObject = null;
+  t.video.hidden = true;
+  t.play.hidden = false;
+  t.controls.forEach((b) => (b.hidden = true));
+  setBig(t, false);
+  setNote(t, note);
+}
+
+function render(s) {
+  $("dot").className = s.live ? "dot live" : "dot";
+  for (const st of s.streams) {
+    let t = tiles.get(st.id);
+    if (!t) {
+      t = makeTile(st.id);
+      tiles.set(st.id, t);
+      $("grid").append(t.root);
+    }
+    t.name.textContent = st.mine ? `${st.name} (you)` : st.name;
+    t.info.textContent = `${st.viewers} watching${st.audio ? "" : " · no sound"}`;
+  }
+  const liveIds = new Set(s.streams.map((st) => st.id));
+  for (const [id, t] of tiles) {
+    if (liveIds.has(id)) continue;
+    stopFeed(t, "", true);
+    t.root.remove();
+    tiles.delete(id);
+    msg(`${t.name.textContent}'s stream ended${s.stops[id] ? `: ${s.stops[id]}` : ""}.`);
+  }
+  $("empty").hidden = s.streams.length > 0;
+  $("usage").textContent = `Used ${s.used_gb} of the ${s.budget_gb} GB monthly safety budget · ${s.feeds}/${s.max_feeds} viewing slots in use`;
+  if (s.golive_url) { $("golive").href = s.golive_url; $("golive").hidden = false; }
+}
+
+// One request every 20 s: a heartbeat for every playing feed, or a plain status check.
+async function tick() {
+  const playing = [...tiles.values()].filter((t) => t.sessionId && !t.busy);
+  const ids = playing.map((t) => t.sessionId);
   try {
-    const s = await api("/api/heartbeat", { session_id: sessionId });
-    if (s.ended) return leave(`Stream ended${s.stops[streamId] ? `: ${s.stops[streamId]}` : ""}.`);
-    const cur = s.streams.find((x) => x.id === streamId);
-    msg(`Watching ${cur ? cur.name : ""} · ${cur ? cur.viewers : 0} watching`);
+    const s = ids.length ? await api("/api/heartbeat", { session_ids: ids }) : await api("/api/status");
+    if (ids.length) {
+      for (const t of playing) {
+        if (t.sessionId && ids.includes(t.sessionId) && !s.alive.includes(t.sessionId)) {
+          stopFeed(t, `Ended${s.stops[t.id] ? `: ${s.stops[t.id]}` : ""}.`, true);
+        }
+      }
+    }
+    if ($("msg").textContent === "Checking…") msg("");
+    render(s);
   } catch (e) { msg(e.message); }
 }
 
-function leave(reason) {
-  const sid = sessionId;
-  sessionId = null;
-  clearInterval(beat);
-  if (sid) api("/api/leave", { session_id: sid }).catch(() => {});
-  if (pc) { pc.close(); pc = null; }
-  $("video").srcObject = null; $("video").hidden = true;
-  $("leave").hidden = true; $("full").hidden = true;
-  msg(reason || "Left.");
-  setTimeout(check, 1500);
-}
-
-$("watch").addEventListener("click", watch);
-$("leave").addEventListener("click", () => leave("Left."));
-$("full").addEventListener("click", () => $("video").requestFullscreen && $("video").requestFullscreen());
 window.addEventListener("pagehide", () => {
-  if (sessionId) fetch("/api/leave", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ session_id: sessionId }), keepalive: true });
+  const ids = [...tiles.values()].map((t) => t.sessionId).filter(Boolean);
+  if (ids.length) fetch("/api/leave", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ session_ids: ids }), keepalive: true });
 });
-check();
-poll = setInterval(check, 20000);
+tick();
+setInterval(tick, 20000);
 </script>
 </body>
 </html>
