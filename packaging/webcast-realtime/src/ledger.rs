@@ -38,7 +38,10 @@ pub fn charge(buckets: &mut Buckets, from_ms: i64, to_ms: i64, viewers: u32, mbp
     let mut t = from_ms;
     while t < to_ms {
         let end = to_ms.min((day_of(t) + 1) * DAY_MS);
-        *buckets.entry(day_of(t)).or_insert(0.0) += gb_for(viewers, mbps, end - t);
+        let gb = gb_for(viewers, mbps, end - t);
+        if gb > 0.0 {
+            *buckets.entry(day_of(t)).or_insert(0.0) += gb;
+        }
         t = end;
     }
     let cutoff = day_of(to_ms) - KEEP_DAYS;

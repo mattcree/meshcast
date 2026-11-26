@@ -63,7 +63,7 @@ const PRESETS = {
 };
 const ICE = [{ urls: "stun:stun.cloudflare.com:3478" }];
 const $ = (id) => document.getElementById(id);
-let pc = null, stream = null, sessionId = null, streamId = null, beat = null, endsAt = 0, watchUrl = "";
+let pc = null, stream = null, sessionId = null, streamId = null, beat = null, endsAt = 0, watchUrl = "", missed = 0;
 
 async function api(path, body) {
   const res = await fetch(path, body === undefined ? { cache: "no-store" } : {
@@ -156,8 +156,35 @@ async function goLive(presetName) {
     return;
   }
   $("dot").className = "dot live"; $("title").textContent = "You're live"; document.title = "🔴 Live";
+  missed = 0;
   beat = setInterval(heartbeat, 20000);
-  heartbeat();
+  setTimeout(heartbeat, 1500); // first screenshot once a frame or two has arrived
+}
+
+// A small JPEG of what is being shared, shown on the watch page until someone
+// presses play. Taken from the capture itself, so it works while this tab is
+// in the background; the preview is only a fallback.
+async function snapshot() {
+  const track = stream && stream.getVideoTracks()[0];
+  if (!track || track.readyState !== "live") return null;
+  let src = null;
+  if (window.ImageCapture) {
+    const frame = new ImageCapture(track).grabFrame().catch(() => null);
+    src = await Promise.race([frame, new Promise((r) => setTimeout(() => r(null), 1500))]);
+  }
+  if (!src && $("preview").videoWidth) src = $("preview");
+  if (!src) return null;
+  const w = src.videoWidth || src.width, h = src.videoHeight || src.height;
+  const scale = Math.min(1, 480 / w, 270 / h);
+  const c = document.createElement("canvas");
+  c.width = Math.max(1, Math.round(w * scale)); c.height = Math.max(1, Math.round(h * scale));
+  c.getContext("2d").drawImage(src, 0, 0, c.width, c.height);
+  if (src.close) src.close();
+  for (const quality of [0.6, 0.35]) {
+    const b64 = c.toDataURL("image/jpeg", quality).split(",")[1] || "";
+    if (b64 && b64.length <= 90000) return b64;
+  }
+  return null;
 }
 
 async function heartbeat() {
@@ -165,13 +192,18 @@ async function heartbeat() {
   if (Date.now() >= endsAt) return stop("Maximum stream length reached.");
   try {
     const sid = sessionId;
-    const s = await api("/api/heartbeat", { session_ids: [sid] });
+    const thumb = await snapshot().catch(() => null);
     if (sessionId !== sid) return;
+    const s = await api("/api/heartbeat", thumb ? { session_ids: [sid], thumb } : { session_ids: [sid] });
+    if (sessionId !== sid) return;
+    missed = 0;
     if (!s.alive.includes(sid)) return stop(`Stream ended: ${s.stops[streamId] || "stopped by the server"}.`);
     const mins = Math.max(0, Math.round((endsAt - Date.now()) / 60000));
     const mine = s.streams.find((x) => x.mine);
     setStatus(`Live${$("note").hidden ? " with sound" : " (no sound)"} · ${mine ? mine.viewers : 0} watching · auto-stops in ${mins} min`, "ok");
   } catch (e) {
+    // The server cuts a stream it hasn't heard from for a minute; stop here too.
+    if (++missed >= 3) return stop("Lost contact with the server, so the stream was stopped.", true);
     setStatus(`${e.message}`, "err");
   }
 }

@@ -19,7 +19,8 @@
   .tile { background:var(--panel); border:1px solid var(--line); border-radius:12px; overflow:hidden; display:grid; }
   .tile.big { grid-column:1 / -1; }
   .stage { position:relative; aspect-ratio:16/9; background:#000; display:grid; place-items:center; }
-  .stage video { position:absolute; inset:0; width:100%; height:100%; object-fit:contain; background:#000; }
+  .stage video, .stage img { position:absolute; inset:0; width:100%; height:100%; object-fit:contain; background:#000; }
+  .stage img { opacity:.75; }
   .bar { display:flex; gap:8px; align-items:center; flex-wrap:wrap; padding:10px 12px; }
   .name { font-weight:600; }
   .info, .note, #msg, footer { color:var(--dim); }
@@ -51,6 +52,7 @@
 const ICE = [{ urls: "stun:stun.cloudflare.com:3478" }];
 const $ = (id) => document.getElementById(id);
 const tiles = new Map(); // stream id → tile
+let missed = 0;
 
 async function api(path, body) {
   const res = await fetch(path, body === undefined ? { cache: "no-store" } : {
@@ -79,8 +81,14 @@ function makeTile(id) {
   t.video = el("video");
   t.video.playsInline = true;
   t.video.hidden = true;
+  // The streamer's latest screenshot, shown until Play.
+  t.thumb = el("img");
+  t.thumb.alt = "";
+  t.thumb.hidden = true;
+  t.thumb.addEventListener("load", () => { t.thumb.hidden = !!t.sessionId; });
+  t.thumb.addEventListener("error", () => { t.thumb.hidden = true; });
   t.play = el("button", "play", "▶ Play");
-  t.stage.append(t.video, t.play);
+  t.stage.append(t.thumb, t.video, t.play);
   t.name = el("span", "name");
   t.info = el("span", "info");
   t.pause = el("button", "quiet", "Pause");
@@ -132,6 +140,7 @@ async function play(t) {
     // Sound comes on unless another stream is already playing with sound.
     setMuted(t, [...tiles.values()].some((o) => o !== t && o.sessionId && !o.video.muted));
     t.video.hidden = false;
+    t.thumb.hidden = true;
     t.play.hidden = true;
     t.controls.forEach((b) => (b.hidden = false));
     setNote(t, "");
@@ -169,6 +178,7 @@ function render(s) {
       tiles.set(st.id, t);
       $("grid").append(t.root);
     }
+    if (!t.sessionId && !t.busy) t.thumb.src = `/api/thumb?s=${st.id}&t=${Date.now()}`;
     t.name.textContent = st.mine ? `${st.name} (you)` : st.name;
     t.info.textContent = `${st.viewers} watching${st.audio ? "" : " · no sound"}`;
   }
@@ -198,9 +208,14 @@ async function tick() {
         }
       }
     }
+    missed = 0;
     if ($("msg").textContent === "Checking…") msg("");
     render(s);
-  } catch (e) { msg(e.message); }
+  } catch (e) {
+    msg(e.message);
+    // The server cuts feeds it hasn't heard from for a minute; stop here too.
+    if (++missed >= 3) for (const t of playing) if (t.sessionId) stopFeed(t, "Lost contact with the server.");
+  }
 }
 
 window.addEventListener("pagehide", () => {

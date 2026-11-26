@@ -198,6 +198,26 @@ async fn handle(mut req: Request, env: &Env) -> Result<Response> {
         return json_resp(&v, 200);
     }
 
+    if req.method() == Method::Get && path == "/api/thumb" && site.kind == "watch" {
+        let stream = url
+            .query_pairs()
+            .find(|(k, _)| k == "s")
+            .map(|(_, v)| json!(v));
+        if !valid_stream_id(stream.as_ref()) {
+            return text("Not found", 404);
+        }
+        let (v, status) = call_do(env, "thumb", json!({ "stream": stream })).await?;
+        let jpeg = v["jpeg"].as_str().and_then(decode_thumb);
+        return match (status, jpeg) {
+            (200, Some(bytes)) => {
+                let mut resp = harden(Response::from_bytes(bytes)?)?;
+                resp.headers_mut().set("Content-Type", "image/jpeg")?;
+                Ok(resp)
+            }
+            _ => text("Not found", 404),
+        };
+    }
+
     // State-changing calls: same-origin JSON POSTs only.
     if req.method() != Method::Post {
         return text("Method not allowed", 405);
@@ -248,6 +268,16 @@ async fn handle(mut req: Request, env: &Env) -> Result<Response> {
     if op == "watch" && !valid_stream_id(body.get("stream")) {
         return json_resp(&json!({ "error": "bad request" }), 400);
     }
+    // A screenshot may ride along with a streamer's heartbeat. A bad one is
+    // dropped, never allowed to fail the heartbeat that keeps the stream alive.
+    if let Some(obj) = body.as_object_mut()
+        && let Some(thumb) = obj.remove("thumb")
+        && site.kind == "golive"
+        && op == "heartbeat"
+        && thumb.as_str().and_then(decode_thumb).is_some()
+    {
+        obj.insert("thumb".into(), thumb);
+    }
     // The identity comes from the verified token, never from the client.
     body["email"] = json!(email);
     let (v, status) = call_do(env, op, body).await?;
@@ -266,6 +296,21 @@ fn valid_session_id(v: Option<&Value>) -> bool {
             && s.bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
     })
+}
+
+const MAX_THUMB_BYTES: usize = 80_000;
+
+/// Base64 → bytes, only if it is a JPEG of a sane size.
+fn decode_thumb(b64: &str) -> Option<Vec<u8>> {
+    if b64.len() > MAX_THUMB_BYTES * 4 / 3 + 4 {
+        return None;
+    }
+    let bytes = STANDARD.decode(b64).ok()?;
+    let jpeg = bytes.len() >= 4
+        && bytes.len() <= MAX_THUMB_BYTES
+        && bytes.starts_with(&[0xFF, 0xD8, 0xFF])
+        && bytes.ends_with(&[0xFF, 0xD9]);
+    jpeg.then_some(bytes)
 }
 
 /// Stream ids are ours: 24 lowercase hex characters.
@@ -564,6 +609,18 @@ struct SessionBody {
 struct SessionsBody {
     email: String,
     session_ids: Vec<String>,
+    /// A streamer's latest screenshot (base64 JPEG, already validated).
+    #[serde(default)]
+    thumb: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct StreamBody {
+    stream: String,
+}
+
+fn thumb_key(stream_id: &str) -> String {
+    format!("thumb:{stream_id}")
 }
 
 #[derive(Deserialize)]
@@ -618,7 +675,6 @@ impl Broadcast {
         })
     }
 
-    /// Every caller saves afterwards, which also persists a migration.
     async fn load(&self) -> Result<policy::State> {
         let mut st: policy::State = self
             .state
@@ -628,8 +684,28 @@ impl Broadcast {
             .unwrap_or_else(|| policy::State::new(now_ms()));
         if st.migrate(now_ms()) {
             console_log!("migrated state from the single-stream version");
+            self.save(&st).await?;
         }
         Ok(st)
+    }
+
+    /// End of an operation: persist what changed since `loaded`, drop the
+    /// screenshots of streams that ended, and keep the safety timer running.
+    async fn finish(&self, loaded: &policy::State, st: &policy::State) -> Result<()> {
+        if st.needs_saving(loaded) {
+            self.save(st).await?;
+        }
+        for id in loaded
+            .streams
+            .keys()
+            .filter(|id| !st.streams.contains_key(*id))
+        {
+            self.state.storage().delete(&thumb_key(id)).await?;
+        }
+        if st.needs_tick() {
+            self.ensure_alarm().await?;
+        }
+        Ok(())
     }
 
     async fn save(&self, st: &policy::State) -> Result<()> {
@@ -675,20 +751,42 @@ impl Broadcast {
     async fn op(&self, op: &str, body: &str) -> Result<Response> {
         let cfg = self.cfg()?;
         let mut st = self.load().await?;
+        let loaded = st.clone();
         let resp = match op {
+            // Read-only: a screenshot is served only while its stream is live.
+            "thumb" => {
+                let b: StreamBody = serde_json::from_str(body)?;
+                let jpeg: Option<String> = if st.is_live(&b.stream) {
+                    self.state.storage().get(&thumb_key(&b.stream)).await?
+                } else {
+                    None
+                };
+                return match jpeg {
+                    Some(j) => Response::from_json(&json!({ "jpeg": j })),
+                    None => Ok(Response::from_json(&json!({}))?.with_status(404)),
+                };
+            }
             "status" => {
                 let b: EmailBody = serde_json::from_str(body)?;
                 st.settle(now_ms(), &cfg);
                 Response::from_json(&st.status(now_ms(), &cfg, Some(&b.email)))
             }
-            "publish" => return self.publish(st, &cfg, body).await,
+            "publish" => {
+                let resp = self.publish(&mut st, &cfg, body).await;
+                self.finish(&loaded, &st).await?;
+                return resp;
+            }
             "stop" => {
                 let b: EmailBody = serde_json::from_str(body)?;
                 st.end_stream(&b.email, now_ms(), &cfg);
                 self.drain_closing(&mut st).await;
                 Response::from_json(&json!({ "ok": true }))
             }
-            "watch" => return self.watch(st, &cfg, body).await,
+            "watch" => {
+                let resp = self.watch(&mut st, &cfg, body).await;
+                self.finish(&loaded, &st).await?;
+                return resp;
+            }
             "answer" => {
                 let b: SessionBody = serde_json::from_str(body)?;
                 let Some(sdp) = b.sdp.filter(|s| s.len() <= 100_000) else {
@@ -720,18 +818,21 @@ impl Broadcast {
                     .collect();
                 let mut v = serde_json::to_value(st.status(now, &cfg, Some(&b.email)))?;
                 v["alive"] = json!(alive);
+                // Only the owner of a live stream can set its screenshot.
+                if let (Some(thumb), [sid]) = (&b.thumb, b.session_ids.as_slice())
+                    && let Some(stream) = st.owns_stream(&b.email, sid)
+                {
+                    self.state.storage().put(&thumb_key(&stream), thumb).await?;
+                }
                 Response::from_json(&v)
             }
             _ => return Response::error("Not found", 404),
         };
-        self.save(&st).await?;
-        if st.needs_tick() {
-            self.ensure_alarm().await?;
-        }
+        self.finish(&loaded, &st).await?;
         resp
     }
 
-    async fn publish(&self, mut st: policy::State, cfg: &Config, body: &str) -> Result<Response> {
+    async fn publish(&self, st: &mut policy::State, cfg: &Config, body: &str) -> Result<Response> {
         let b: PublishBody = serde_json::from_str(body)?;
         if b.sdp.len() > 100_000 || b.tracks.is_empty() || b.tracks.len() > 2 {
             return refusal("bad offer");
@@ -749,12 +850,12 @@ impl Broadcast {
         let now = now_ms();
         let stream_id = Self::random_hex()?;
         if let Err(r) = st.begin_publish(&b.email, &display_name(&b.email), &stream_id, now, cfg) {
-            self.drain_closing(&mut st).await;
-            self.save(&st).await?;
+            self.drain_closing(st).await;
+            self.save(st).await?;
             return refusal(r.0);
         }
-        self.drain_closing(&mut st).await; // e.g. our own previous stream
-        self.save(&st).await?; // reservation persisted before any SFU call
+        self.drain_closing(st).await; // e.g. our own previous stream
+        self.save(st).await?; // reservation persisted before any SFU call
         self.ensure_alarm().await?;
 
         let sfu = Sfu::from_env(&self.env)?;
@@ -768,7 +869,7 @@ impl Broadcast {
             Ok((sid, answer)) => {
                 let mids = tracks.iter().map(|(m, _)| m.clone()).collect();
                 let ok = st.complete_publish(&stream_id, sid.clone(), mids, names, now_ms());
-                self.save(&st).await?;
+                self.save(st).await?;
                 if !ok {
                     return refusal("stream start was cancelled");
                 }
@@ -778,23 +879,23 @@ impl Broadcast {
             }
             Err(e) => {
                 st.abort_publish(&stream_id);
-                self.save(&st).await?;
+                self.save(st).await?;
                 Err(e.into())
             }
         }
     }
 
-    async fn watch(&self, mut st: policy::State, cfg: &Config, body: &str) -> Result<Response> {
+    async fn watch(&self, st: &mut policy::State, cfg: &Config, body: &str) -> Result<Response> {
         let b: WatchBody = serde_json::from_str(body)?;
         let placeholder = format!("pending-{}", Self::random_hex()?);
         let ticket = match st.begin_view(&b.email, &b.stream, &placeholder, now_ms(), cfg) {
             Ok(t) => t,
             Err(r) => {
-                self.save(&st).await?;
+                self.save(st).await?;
                 return refusal(r.0);
             }
         };
-        self.save(&st).await?; // reserved slot is persisted (and charged) before the SFU call
+        self.save(st).await?; // reserved slot is persisted (and charged) before the SFU call
         self.ensure_alarm().await?;
 
         let sfu = Sfu::from_env(&self.env)?;
@@ -817,9 +918,9 @@ impl Broadcast {
                     cfg,
                 );
                 if !ok {
-                    self.drain_closing(&mut st).await;
+                    self.drain_closing(st).await;
                 }
-                self.save(&st).await?;
+                self.save(st).await?;
                 if !ok {
                     return refusal("the stream ended");
                 }
@@ -827,7 +928,7 @@ impl Broadcast {
             }
             Err(e) => {
                 st.abort_view(&placeholder);
-                self.save(&st).await?;
+                self.save(st).await?;
                 Err(e.into())
             }
         }
@@ -863,12 +964,10 @@ impl DurableObject for Broadcast {
         let _guard = self.lock.lock().await;
         let cfg = self.cfg()?;
         let mut st = self.load().await?;
+        let loaded = st.clone();
         st.tick(now_ms(), &cfg);
         self.drain_closing(&mut st).await;
-        self.save(&st).await?;
-        if st.needs_tick() {
-            self.state.storage().set_alarm(TICK_MS).await?;
-        }
+        self.finish(&loaded, &st).await?;
         Response::ok("ok")
     }
 }

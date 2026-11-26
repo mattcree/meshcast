@@ -243,6 +243,18 @@ impl State {
             .is_some_and(|p| p.session_id.is_some())
     }
 
+    /// Whether this state must be written back, given what was loaded. With
+    /// nobody connected, the charge clock moving on is not worth a storage
+    /// write: an idle gap costs nothing however long it is.
+    pub fn needs_saving(&self, loaded: &State) -> bool {
+        if self.audience() > 0 || loaded.audience() > 0 {
+            return self != loaded;
+        }
+        let mut same_clock = loaded.clone();
+        same_clock.last_charge = self.last_charge;
+        same_clock != *self
+    }
+
     /// Charge the ledger up to `now`. Every operation starts with this.
     pub fn settle(&mut self, now: i64, cfg: &Config) {
         if now > self.last_charge {
@@ -1178,6 +1190,36 @@ mod tests {
         s.heartbeat("matt@x.co", "pub-s39", T0 + 61 * MIN, &cfg());
         s.tick(T0 + 61 * MIN + 1, &cfg());
         assert!(s.stops.is_empty());
+    }
+
+    #[test]
+    fn idle_clock_alone_is_not_worth_saving() {
+        // Nobody connected: a status check only moves the charge clock.
+        let loaded = State::new(T0);
+        let mut s = loaded.clone();
+        s.settle(T0 + MIN, &cfg());
+        assert!(!s.needs_saving(&loaded));
+        // Skipping that write loses nothing: the idle gap is charged as zero later.
+        let mut later = loaded.clone();
+        go_live(&mut later, "matt@x.co", "s1", T0 + 600 * MIN).unwrap();
+        join(&mut later, "f@x.co", "v1", T0 + 600 * MIN).unwrap();
+        later.settle(T0 + 660 * MIN, &cfg());
+        assert!((window_total(&later.buckets, T0 + 660 * MIN) - 4.5).abs() < 1e-9);
+        // Anything else is saved: a stream starting, a heartbeat, a feed, a charge.
+        let mut s = loaded.clone();
+        go_live(&mut s, "matt@x.co", "s1", T0).unwrap();
+        assert!(s.needs_saving(&loaded));
+        let live = s.clone();
+        s.heartbeat("matt@x.co", "pub-s1", T0 + MIN, &cfg());
+        assert!(s.needs_saving(&live));
+        join(&mut s, "f@x.co", "v1", T0 + MIN).unwrap();
+        let watching = s.clone();
+        s.settle(T0 + 2 * MIN, &cfg());
+        assert!(s.needs_saving(&watching));
+        // The last feed going away is saved too (it was charged up to now).
+        let mut gone = watching.clone();
+        gone.viewers.clear();
+        assert!(gone.needs_saving(&watching));
     }
 
     #[test]
