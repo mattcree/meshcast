@@ -116,6 +116,10 @@ pub struct Closing {
     pub session_id: String,
     pub mids: Vec<String>,
     pub since: i64,
+    /// For a feed: the stream it was receiving. `None` for publisher sessions
+    /// and for sessions from state stored by earlier versions.
+    #[serde(default)]
+    pub stream: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -186,6 +190,7 @@ impl State {
                     session_id,
                     mids: p.mids,
                     since: now,
+                    stream: None,
                 });
             }
         }
@@ -204,6 +209,7 @@ impl State {
                     session_id: k,
                     mids: v.mids,
                     since: now,
+                    stream: None,
                 });
             }
         }
@@ -363,6 +369,7 @@ impl State {
                     session_id,
                     mids,
                     since: now,
+                    stream: None,
                 });
                 false
             }
@@ -475,6 +482,7 @@ impl State {
                     session_id,
                     mids,
                     since: now,
+                    stream: None,
                 });
                 false
             }
@@ -493,14 +501,8 @@ impl State {
 
     pub fn leave(&mut self, email: &str, session_id: &str, now: i64, cfg: &Config) {
         self.settle(now, cfg);
-        if self.owns_viewer(email, session_id)
-            && let Some(v) = self.viewers.remove(session_id)
-        {
-            self.closing.push(Closing {
-                session_id: session_id.into(),
-                mids: v.mids,
-                since: now,
-            });
+        if self.owns_viewer(email, session_id) {
+            self.drop_viewer(session_id, now);
         }
     }
 
@@ -536,6 +538,7 @@ impl State {
                 session_id,
                 mids: p.mids,
                 since: now,
+                stream: None,
             });
         }
         let feeds: Vec<String> = self
@@ -578,6 +581,7 @@ impl State {
                 session_id: key.into(),
                 mids: v.mids,
                 since: now,
+                stream: Some(v.stream),
             });
         }
     }
@@ -640,10 +644,17 @@ impl State {
 
     /// The SFU refused a close because the session isn't connected. Returns
     /// true once the session has been dropped (see `NOT_READY_GIVE_UP_MS`).
+    ///
+    /// A feed is never dropped while the stream it was receiving still exists:
+    /// a session that is not connected now could connect later, and only that
+    /// stream could send it anything. Until the stream ends it stays charged.
     pub fn close_not_ready(&mut self, session_id: &str, now: i64) -> bool {
         let before = self.closing.len();
-        self.closing
-            .retain(|c| !(c.session_id == session_id && now - c.since > NOT_READY_GIVE_UP_MS));
+        let streams = &self.streams;
+        self.closing.retain(|c| {
+            let fed = c.stream.as_ref().is_some_and(|s| streams.contains_key(s));
+            !(c.session_id == session_id && !fed && now - c.since > NOT_READY_GIVE_UP_MS)
+        });
         self.closing.len() != before
     }
 
@@ -878,11 +889,23 @@ mod tests {
         let mut s = live();
         join(&mut s, "f@x.co", "v1", T0).unwrap();
         s.leave("f@x.co", "v1", T0, &cfg());
-        // "Not connected" is retried for five minutes, then dropped.
+        // "Not connected" is never dropped while the stream it was receiving is
+        // live: it could still connect, so it stays charged.
         assert!(!s.close_not_ready("v1", T0 + 4 * MIN));
+        assert!(!s.close_not_ready("v1", T0 + 30 * MIN));
         assert_eq!(closing_ids(&s), vec!["v1"]);
-        assert!(s.close_not_ready("v1", T0 + 5 * MIN + 1));
+        s.settle(T0 + 60 * MIN, &cfg());
+        assert!((window_total(&s.buckets, T0 + 60 * MIN) - 4.5).abs() < 1e-9);
+        // Once that stream has ended (and five minutes have passed), it goes.
+        s.end_stream("matt@x.co", "pub-s1", T0 + 60 * MIN, &cfg());
+        s.closed("pub-s1", &["0".into(), "1".into()]);
+        assert!(s.close_not_ready("v1", T0 + 61 * MIN));
         assert!(s.closing.is_empty());
+        // A publisher session nobody can pull from is dropped after five minutes.
+        let mut s = live();
+        s.end_stream("matt@x.co", "pub-s1", T0, &cfg());
+        assert!(!s.close_not_ready("pub-s1", T0 + 4 * MIN));
+        assert!(s.close_not_ready("pub-s1", T0 + 5 * MIN + 1));
         // Any other failure keeps being charged until two hours past the
         // longest possible stream, then is handed back for logging.
         let mut s = live();

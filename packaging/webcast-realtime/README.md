@@ -36,7 +36,7 @@ The ledger is deliberately pessimistic: every feed is charged at the assumed rat
 
 Both pages also stop on their own if they cannot reach the Worker for a minute, which is when the Worker would cut them anyway.
 
-A session the SFU will not close keeps being charged, but not for ever, or one stuck entry would eventually lock everyone out. If the SFU says the session is not connected, it is dropped after five minutes. Any other failure is retried until two hours after the longest possible stream and then given up, with an error in the Worker's log. Calls to the SFU time out after ten seconds, so a stalled SFU cannot hold up the safety timer, and the timer schedules its next run before doing any work.
+A session the SFU will not close keeps being charged, but not for ever, or one stuck entry would eventually lock everyone out. If the SFU says the session is not connected, it is dropped after five minutes, but a viewer's feed only once the stream it was receiving has ended; until then it could still connect, so it stays charged. Any other failure is retried until two hours after the longest possible stream and then given up, with an error in the Worker's log. Calls to the SFU time out after ten seconds, so a stalled SFU cannot hold up the safety timer, and the timer schedules its next run before doing any work.
 
 The values are in `wrangler.toml.template`; change them there and redeploy.
 

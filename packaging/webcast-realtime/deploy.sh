@@ -37,7 +37,7 @@ host_re='^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$'
 [[ ${VIEWER_AUD:-} =~ ^[0-9a-f]{64}$ && ${STREAMER_AUD:-} =~ ^[0-9a-f]{64}$ ]] || die "AUD tags missing (run ../webcast/cloudflare-sync.sh)"
 [[ $VIEWER_AUD != "$STREAMER_AUD" ]] || die "the two Access apps must differ"
 [[ ${REALTIME_APP_ID:-} =~ ^[0-9a-f]{32}$ ]] || die "REALTIME_APP_ID missing/invalid in webcast.env"
-[[ -f $TOKEN_FILE ]] || die "no Realtime app token at $TOKEN_FILE"
+[[ -s $TOKEN_FILE && -n $(tr -d '[:space:]' <"$TOKEN_FILE") ]] || die "no Realtime app token at $TOKEN_FILE"
 [[ $(stat -c %a "$TOKEN_FILE") =~ ^[46]00$ ]] || die "$TOKEN_FILE must be mode 600"
 [[ -s $CF_TOKEN_FILE ]] || die "no Cloudflare API token at $CF_TOKEN_FILE"
 [[ $(stat -c %a "$CF_TOKEN_FILE") =~ ^[46]00$ ]] || die "$CF_TOKEN_FILE must be mode 600"
