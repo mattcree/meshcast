@@ -36,6 +36,8 @@ The ledger is deliberately pessimistic: every feed is charged at the assumed rat
 
 Both pages also stop on their own if they cannot reach the Worker for a minute, which is when the Worker would cut them anyway.
 
+A session the SFU will not close keeps being charged, but not for ever, or one stuck entry would eventually lock everyone out. If the SFU says the session is not connected, it is dropped after five minutes. Any other failure is retried until two hours after the longest possible stream and then given up, with an error in the Worker's log. Calls to the SFU time out after ten seconds, so a stalled SFU cannot hold up the safety timer, and the timer schedules its next run before doing any work.
+
 The values are in `wrangler.toml.template`; change them there and redeploy.
 
 ### Workers Free plan limits
@@ -79,6 +81,7 @@ Layout: `src/policy.rs` is the pure state machine, `src/ledger.rs` the usage acc
 ## What has been verified
 
 - Locally against the real SFU: publish and watch with sound, every refusal path, and server cut-off of a silent viewer and of a hung streamer (single-stream version).
+- Locally, after the review fixes: a stale tab no longer ends a stream restarted elsewhere, Stop while connecting leaves nothing running, a tile paused before its first frame can be played again, and the server cut-off still fires with nothing calling the Worker.
 - Locally against the real SFU, with synthetic video: two streams at once in the grid, both playing side by side, pause freeing its slot on the server, one stream ending without disturbing the other, screenshots (also while the streamer's tab is in the background) and their refusal paths, playback with a (silent) audio track, and the server cutting a stream and its feed about 70 seconds after both pages lost contact, with nothing else calling the Worker.
 - The upgrade from the single-stream version, against real local storage holding a live stream and viewer: the ledger carried over and both old sessions were closed.
 - Deployed (single-stream version): unauthenticated requests of any kind are redirected to the Access login, the `workers.dev` address is off, a real Access login reaches both pages, and the off switch makes the Worker unreachable.
@@ -86,5 +89,6 @@ Layout: `src/policy.rs` is the pure state machine, `src/ledger.rs` the usage acc
 
 ## Known problems
 
+- The "session not connected" give-up rule has unit tests but has not been seen end to end: the SFU answers that way for a session id it does not know, and none of the local tests produced one.
 - If a stream's audio track carries no packets at all, the SFU refuses to hand it to viewers (`empty_track_error`) and Play fails with a server error. Seen locally with a synthetic audio source that never started. Whether real shared audio does this during silence is untested.
 - Someone who is live with system audio shared and also plays a friend's tile with sound sends that friend's sound back out on their own stream; two people doing this to each other makes a loop. Mute the tiles you play while you are live.

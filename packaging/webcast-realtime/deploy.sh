@@ -110,10 +110,9 @@ PY
 say "Deploying"
 wr deploy
 
-if ! wr secret list 2>/dev/null | grep -q '"REALTIME_APP_TOKEN"'; then
-	say "Uploading the Realtime app token as a Worker secret"
-	tr -d '[:space:]' <"$TOKEN_FILE" | wr secret put REALTIME_APP_TOKEN >/dev/null
-fi
+# Always uploaded, so a replaced token (new Realtime app) takes effect on deploy.
+say "Uploading the Realtime app token as a Worker secret"
+tr -d '[:space:]' <"$TOKEN_FILE" | wr secret put REALTIME_APP_TOKEN >/dev/null
 
 cat <<EOF
 

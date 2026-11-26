@@ -55,10 +55,12 @@ const tiles = new Map(); // stream id → tile
 let missed = 0;
 
 async function api(path, body) {
-  const res = await fetch(path, body === undefined ? { cache: "no-store" } : {
-    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+  // An expired sign-in answers with a redirect to the login page. Followed, it
+  // would fail as a bare network error, so it is caught here instead.
+  const res = await fetch(path, body === undefined ? { cache: "no-store", redirect: "manual" } : {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body), redirect: "manual",
   });
-  if (res.redirected || (res.headers.get("Content-Type") || "").startsWith("text/html")) throw new Error("Your sign-in expired. Reload the page.");
+  if (res.type === "opaqueredirect" || res.status === 401 || (res.headers.get("Content-Type") || "").startsWith("text/html")) throw new Error("Your sign-in expired. Reload the page.");
   const data = await res.json().catch(() => ({}));
   if (!res.ok || data.error) throw new Error(data.error || `server error (${res.status})`);
   return data;
@@ -144,8 +146,15 @@ async function play(t) {
     t.play.hidden = true;
     t.controls.forEach((b) => (b.hidden = false));
     setNote(t, "");
-    // If the browser won't start it with sound, start it muted rather than frozen.
-    await t.video.play().catch(() => { setMuted(t, true); return t.video.play().catch(() => {}); });
+    // Not awaited: it only settles once a first frame arrives, and the tile
+    // must not stay busy (unplayable, without heartbeats) until then. If the
+    // browser won't start it with sound, start it muted rather than frozen.
+    const sid = t.sessionId;
+    t.video.play().catch(() => {
+      if (t.sessionId !== sid) return; // stopped meanwhile
+      setMuted(t, true);
+      t.video.play().catch(() => {});
+    });
   } catch (e) {
     stopFeed(t, e.message);
   } finally {

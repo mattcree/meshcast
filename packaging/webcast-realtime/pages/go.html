@@ -40,6 +40,7 @@
       <button class="go preset" data-preset="film"><span>Go live: Film / video</span><small>1080p · 30 fps · lighter</small></button>
     </div>
     <p class="hint">Then pick a window, or a tab / entire screen with “Share audio” ticked for sound. Your microphone is never captured.</p>
+    <p class="note" id="ended" hidden></p>
     <p class="hint" id="budget"></p>
     <div id="startErr" class="err" role="alert" hidden></div>
   </div>
@@ -66,10 +67,12 @@ const $ = (id) => document.getElementById(id);
 let pc = null, stream = null, sessionId = null, streamId = null, beat = null, endsAt = 0, watchUrl = "", missed = 0;
 
 async function api(path, body) {
-  const res = await fetch(path, body === undefined ? { cache: "no-store" } : {
-    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+  // An expired sign-in answers with a redirect to the login page. Followed, it
+  // would fail as a bare network error, so it is caught here instead.
+  const res = await fetch(path, body === undefined ? { cache: "no-store", redirect: "manual" } : {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body), redirect: "manual",
   });
-  if (res.redirected || res.status === 401 || (res.headers.get("Content-Type") || "").startsWith("text/html")) {
+  if (res.type === "opaqueredirect" || res.status === 401 || (res.headers.get("Content-Type") || "").startsWith("text/html")) {
     throw new Error("Your sign-in expired. Reload the page.");
   }
   const data = await res.json().catch(() => ({}));
@@ -78,6 +81,7 @@ async function api(path, body) {
 }
 
 function showStartError(msg) { $("startErr").textContent = msg; $("startErr").hidden = !msg; }
+function showEnded(msg) { $("ended").textContent = msg; $("ended").hidden = !msg; }
 function setStatus(text, cls = "") { $("status").textContent = text; $("status").className = cls; }
 
 async function refreshStatus() {
@@ -107,6 +111,7 @@ const waitIce = (pc) => new Promise((resolve) => {
 async function goLive(presetName) {
   const preset = PRESETS[presetName];
   showStartError("");
+  showEnded("");
   document.querySelectorAll(".preset").forEach((b) => (b.disabled = true));
   try {
     stream = await navigator.mediaDevices.getDisplayMedia({
@@ -122,10 +127,13 @@ async function goLive(presetName) {
   const [video] = stream.getVideoTracks();
   const [audio] = stream.getAudioTracks();
   if ("contentHint" in video) video.contentHint = preset.contentHint;
-  video.addEventListener("ended", () => stop("You stopped sharing."));
+  const myStream = stream;
+  video.addEventListener("ended", () => { if (stream === myStream) stop("You stopped sharing."); });
 
-  pc = new RTCPeerConnection({ iceServers: ICE, bundlePolicy: "max-bundle" });
-  const vt = pc.addTransceiver(video, { direction: "sendonly", streams: [stream],
+  // `mine` is this attempt's connection. If Stop is pressed while it is still
+  // connecting, `pc` no longer equals it and the attempt backs out quietly.
+  const mine = (pc = new RTCPeerConnection({ iceServers: ICE, bundlePolicy: "max-bundle" }));
+  const vt = mine.addTransceiver(video, { direction: "sendonly", streams: [stream],
     sendEncodings: [{ maxBitrate: preset.maxBitrate, maxFramerate: preset.frameRate }] });
   // Prefer H.264 so every browser (incl. Safari/iPhone) can play it.
   const caps = RTCRtpSender.getCapabilities && RTCRtpSender.getCapabilities("video");
@@ -134,7 +142,7 @@ async function goLive(presetName) {
     if (h264.length) vt.setCodecPreferences([...h264, ...caps.codecs.filter((c) => !/h264/i.test(c.mimeType))]);
   }
   const tracks = [{ t: vt, trackName: "video" }];
-  if (audio) tracks.push({ t: pc.addTransceiver(audio, { direction: "sendonly", streams: [stream], sendEncodings: [{ maxBitrate: 128_000 }] }), trackName: "audio" });
+  if (audio) tracks.push({ t: mine.addTransceiver(audio, { direction: "sendonly", streams: [stream], sendEncodings: [{ maxBitrate: 128_000 }] }), trackName: "audio" });
 
   $("start").hidden = true; $("live").hidden = false;
   $("preview").srcObject = stream;
@@ -143,16 +151,23 @@ async function goLive(presetName) {
   setStatus("Connecting…");
 
   try {
-    await pc.setLocalDescription(await pc.createOffer());
-    await waitIce(pc);
+    await mine.setLocalDescription(await mine.createOffer());
+    await waitIce(mine);
+    if (pc !== mine) return;
     const res = await api("/api/publish", {
-      sdp: pc.localDescription.sdp,
+      sdp: mine.localDescription.sdp,
       tracks: tracks.map(({ t, trackName }) => ({ mid: t.mid, track_name: trackName })),
     });
+    if (pc !== mine) {
+      // Stopped while the server was starting it: end what it started.
+      api("/api/stop", { session_id: res.session_id }).catch(() => {});
+      return;
+    }
     sessionId = res.session_id; streamId = res.stream; endsAt = res.ends_at;
-    await pc.setRemoteDescription({ type: "answer", sdp: res.answer });
+    await mine.setRemoteDescription({ type: "answer", sdp: res.answer });
+    if (pc !== mine) return;
   } catch (e) {
-    stop(e.message, true);
+    if (pc === mine) stop(e.message, true);
     return;
   }
   $("dot").className = "dot live"; $("title").textContent = "You're live"; document.title = "🔴 Live";
@@ -197,22 +212,23 @@ async function heartbeat() {
     const s = await api("/api/heartbeat", thumb ? { session_ids: [sid], thumb } : { session_ids: [sid] });
     if (sessionId !== sid) return;
     missed = 0;
-    if (!s.alive.includes(sid)) return stop(`Stream ended: ${s.stops[streamId] || "stopped by the server"}.`);
+    if (!s.alive.includes(sid)) return stop(`Your stream ended: ${s.stops[streamId] || "stopped by the server"}.`, false, true);
     const mins = Math.max(0, Math.round((endsAt - Date.now()) / 60000));
     const mine = s.streams.find((x) => x.mine);
     setStatus(`Live${$("note").hidden ? " with sound" : " (no sound)"} · ${mine ? mine.viewers : 0} watching · auto-stops in ${mins} min`, "ok");
   } catch (e) {
     // The server cuts a stream it hasn't heard from for a minute; stop here too.
-    if (++missed >= 3) return stop("Lost contact with the server, so the stream was stopped.", true);
+    if (++missed >= 3) return stop(`The stream was stopped after a minute without contact with the server (${e.message})`, true);
     setStatus(`${e.message}`, "err");
   }
 }
 
-async function stop(reason = "", isError = false) {
+// `alreadyGone`: the server has said this session is over, so there is nothing to tell it.
+async function stop(reason = "", isError = false, alreadyGone = false) {
   const sid = sessionId;
   sessionId = null;
   clearInterval(beat);
-  if (sid) api("/api/stop", {}).catch(() => {});
+  if (sid && !alreadyGone) api("/api/stop", { session_id: sid }).catch(() => {});
   if (pc) { pc.close(); pc = null; }
   if (stream) { stream.getTracks().forEach((t) => t.stop()); stream = null; }
   $("preview").srcObject = null;
@@ -220,7 +236,7 @@ async function stop(reason = "", isError = false) {
   document.querySelectorAll(".preset").forEach((b) => (b.disabled = false));
   $("dot").className = "dot"; $("title").textContent = "Go live"; document.title = "Go live";
   showStartError(isError ? reason : "");
-  if (!isError && reason) $("budget").textContent = reason;
+  showEnded(isError ? "" : reason);
   refreshStatus();
 }
 
@@ -231,7 +247,7 @@ $("copy").addEventListener("click", async () => {
   $("copy").textContent = "Copied"; setTimeout(() => ($("copy").textContent = "Copy watch link"), 1500);
 });
 window.addEventListener("pagehide", () => {
-  if (sessionId) fetch("/api/stop", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}", keepalive: true });
+  if (sessionId) fetch("/api/stop", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ session_id: sessionId }), keepalive: true });
 });
 refreshStatus();
 </script>

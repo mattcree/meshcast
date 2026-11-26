@@ -176,10 +176,14 @@ pub fn verify(
     if c.nbf.is_some_and(|nbf| nbf - SKEW_S > now_s) {
         return Err(AuthError::NotYetValid);
     }
-    let email = c.email.map(|e| e.trim().to_lowercase()).unwrap_or_default();
-    if !email.contains('@') {
+    // ASCII only: Unicode lowercasing folds some other characters onto ASCII
+    // letters (the Kelvin sign becomes "k"), which must never produce an
+    // address that matches the allowlist.
+    let email = c.email.unwrap_or_default();
+    if !email.is_ascii() || !email.contains('@') {
         return Err(AuthError::NoEmail);
     }
+    let email = email.trim().to_ascii_lowercase();
     Ok(email)
 }
 
@@ -350,6 +354,21 @@ mod tests {
         let mut c = good_claims();
         c.as_object_mut().unwrap().remove("email");
         assert_eq!(check(&sign(key(1), hdr(), c)), Err(AuthError::NoEmail));
+    }
+
+    #[test]
+    fn rejects_non_ascii_email() {
+        // U+212A (Kelvin sign) lowercases to "k" under Unicode rules.
+        let mut c = good_claims();
+        c["email"] = serde_json::json!("\u{212A}ate@example.com");
+        assert_eq!(check(&sign(key(1), hdr(), c)), Err(AuthError::NoEmail));
+        // Plain upper case is still accepted and lowercased.
+        let mut c = good_claims();
+        c["email"] = serde_json::json!(" Matt@Example.com ");
+        assert_eq!(
+            check(&sign(key(1), hdr(), c)).as_deref(),
+            Ok("matt@example.com")
+        );
     }
 
     #[test]

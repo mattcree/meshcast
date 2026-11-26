@@ -4,6 +4,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::time::Duration;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -12,9 +13,11 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use worker::wasm_bindgen::JsValue;
 use worker::{
-    Date, DurableObject, Env, Fetch, Headers, Method, Request, RequestInit, Response, Result,
-    console_error, console_log, durable_object, event,
+    Date, Delay, DurableObject, Env, Fetch, Headers, Method, Request, RequestInit, Response,
+    Result, console_error, console_log, durable_object, event,
 };
+
+use futures_util::future::{Either, select};
 
 use crate::access::{self, AuthError, KeySet, Role};
 use crate::policy::{self, Config, TICK_MS};
@@ -251,7 +254,7 @@ async fn handle(mut req: Request, env: &Env) -> Result<Response> {
         ("watch", "/api/leave") => "leave",
         _ => return text("Not found", 404),
     };
-    if op == "answer" && !valid_session_id(body.get("session_id")) {
+    if matches!(op, "answer" | "stop") && !valid_session_id(body.get("session_id")) {
         return json_resp(&json!({ "error": "bad request" }), 400);
     }
     // One call covers every feed a page has.
@@ -341,6 +344,8 @@ async fn call_do(env: &Env, op: &str, body: Value) -> Result<(Value, u16)> {
 
 // ============================================================== SFU client
 
+const SFU_TIMEOUT_SECS: u64 = 10;
+
 struct Sfu {
     app_id: String,
     token: String,
@@ -389,13 +394,21 @@ impl Sfu {
             self.app_id
         );
         let req = Request::new_with_init(&url, &init).map_err(|e| err(0, None, e.to_string()))?;
-        let mut resp = Fetch::Request(req)
-            .send()
-            .await
-            .map_err(|e| err(0, None, e.to_string()))?;
-        let status = resp.status_code();
-        let v: Value =
-            serde_json::from_str(&resp.text().await.unwrap_or_default()).unwrap_or(json!({}));
+        // Every operation, and the safety timer, waits on one lock while this
+        // runs, so a stalled SFU must not be able to hold it for long.
+        let exchange = async {
+            let mut resp = Fetch::Request(req).send().await?;
+            let status = resp.status_code();
+            Ok::<_, worker::Error>((status, resp.text().await.unwrap_or_default()))
+        };
+        let timeout = Delay::from(Duration::from_secs(SFU_TIMEOUT_SECS));
+        let (status, text) = match select(Box::pin(exchange), Box::pin(timeout)).await {
+            Either::Left((done, _)) => done.map_err(|e| err(0, None, e.to_string()))?,
+            Either::Right(_) => {
+                return Err(err(0, None, format!("SFU {method:?} {path}: timed out")));
+            }
+        };
+        let v: Value = serde_json::from_str(&text).unwrap_or(json!({}));
         let code = v
             .get("errorCode")
             .and_then(Value::as_str)
@@ -739,10 +752,25 @@ impl Broadcast {
         for c in st.closing.clone() {
             match sfu.force_close(&c.session_id, &c.mids).await {
                 Ok(closed) => st.closed(&c.session_id, &closed),
-                Err(e) if e.status == 410 || e.code.as_deref() == Some("not_found") => {
+                Err(e)
+                    if matches!(e.status, 404 | 410) || e.code.as_deref() == Some("not_found") =>
+                {
                     st.session_gone(&c.session_id)
                 }
-                Err(e) => console_error!("close {} failed: {}", c.session_id, e.msg),
+                // 425 session_error: the session isn't connected. That is what the
+                // SFU answers for one that never connected and for one it no
+                // longer knows, so it is retried for a while and then dropped.
+                Err(e) if e.status == 425 => {
+                    if st.close_not_ready(&c.session_id, now_ms()) {
+                        console_error!("close {}: never connected, dropped", c.session_id);
+                    }
+                }
+                Err(e) => {
+                    console_error!("close {} failed: {}", c.session_id, e.msg);
+                    if e.status == 0 {
+                        break; // unreachable or timed out: try again on the next tick
+                    }
+                }
             }
         }
     }
@@ -782,8 +810,8 @@ impl Broadcast {
                 return resp;
             }
             "stop" => {
-                let b: EmailBody = serde_json::from_str(body)?;
-                st.end_stream(&b.email, now_ms(), &cfg);
+                let b: SessionBody = serde_json::from_str(body)?;
+                st.end_stream(&b.email, &b.session_id, now_ms(), &cfg);
                 self.drain_closing(&mut st).await;
                 Response::from_json(&json!({ "ok": true }))
             }
@@ -966,17 +994,25 @@ impl DurableObject for Broadcast {
     }
 
     async fn alarm(&self) -> Result<Response> {
+        // The next run is scheduled before anything that can fail or wait, so
+        // no error below can leave the timer stopped. It is only cancelled at
+        // the very end, once nothing is left to watch.
+        self.state.storage().set_alarm(TICK_MS).await?;
         let _guard = self.lock.lock().await;
         let cfg = self.cfg()?;
         let mut st = self.load().await?;
         let loaded = st.clone();
-        st.tick(now_ms(), &cfg);
+        for c in st.tick(now_ms(), &cfg) {
+            console_error!(
+                "gave up closing {} after {} minutes of failures; no longer charged",
+                c.session_id,
+                (now_ms() - c.since) / 60_000
+            );
+        }
         self.drain_closing(&mut st).await;
         self.persist(&loaded, &st).await?;
-        if st.needs_tick() {
-            // Re-armed unconditionally: the timer must never depend on what
-            // get_alarm reports from inside its own handler.
-            self.state.storage().set_alarm(TICK_MS).await?;
+        if !st.needs_tick() {
+            self.state.storage().delete_alarm().await?;
         }
         Response::ok("ok")
     }

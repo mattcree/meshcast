@@ -33,6 +33,16 @@ pub const STOP_HEADROOM_MS: i64 = 5 * 60_000;
 /// Only admit someone if there's room for the new audience for this long, so a
 /// new viewer isn't cut off moments after joining.
 pub const ADMIT_HEADROOM_MS: i64 = 2 * STOP_HEADROOM_MS;
+/// A close the SFU refuses because the session "is not ready" (it never
+/// connected, or the SFU has already let go of it) is dropped after this long.
+/// Such a session isn't carrying media, and without this it would be charged
+/// for ever.
+pub const NOT_READY_GIVE_UP_MS: i64 = 5 * 60_000;
+/// Any other close that keeps failing is given up this long after the longest
+/// possible stream. By then every stream that could feed the session has been
+/// ended and an honest page disconnected hours ago; charging on would only
+/// lock everyone out.
+pub const CLOSE_GIVE_UP_EXTRA_MS: i64 = 2 * 60 * 60_000;
 /// How long (and how many) "why did it end" notes are kept for the pages.
 const STOP_NOTE_MS: i64 = 60 * 60_000;
 const STOP_NOTES_MAX: usize = 32;
@@ -299,10 +309,12 @@ impl State {
         cfg: &Config,
     ) -> Result<(), Refusal> {
         self.settle(now, cfg);
-        if let Some(old) = self.stream_of(email) {
-            self.stop_stream(&old, "restarted", now);
-        }
-        if count(self.streams.len()) >= cfg.max_streams {
+        // Every check comes before the old stream is touched, so a refused
+        // start leaves a running stream alone. Replacing a stream moves its
+        // sessions to `closing` and adds one publisher: exposure + 1 either way.
+        let old = self.stream_of(email);
+        let others = count(self.streams.len()) - u32::from(old.is_some());
+        if others >= cfg.max_streams {
             return Err(Refusal(format!(
                 "{} people are already live, which is the limit",
                 cfg.max_streams
@@ -310,6 +322,9 @@ impl State {
         }
         if !self.room_for(self.exposure() + 1, ADMIT_HEADROOM_MS, now, cfg) {
             return Err(self.budget_refusal(now));
+        }
+        if let Some(old) = old {
+            self.stop_stream(&old, "restarted", now);
         }
         self.streams.insert(
             stream_id.into(),
@@ -364,9 +379,12 @@ impl State {
         }
     }
 
-    pub fn end_stream(&mut self, email: &str, now: i64, cfg: &Config) {
+    /// Ends `email`'s stream, but only if `session_id` is its live publisher
+    /// session: a page whose stream was replaced (a restart in another tab)
+    /// must not end the replacement.
+    pub fn end_stream(&mut self, email: &str, session_id: &str, now: i64, cfg: &Config) {
         self.settle(now, cfg);
-        if let Some(id) = self.stream_of(email) {
+        if let Some(id) = self.owns_stream(email, session_id) {
             self.stop_stream(&id, "stopped by the streamer", now);
         }
     }
@@ -579,8 +597,9 @@ impl State {
         }
     }
 
-    /// The periodic safety check.
-    pub fn tick(&mut self, now: i64, cfg: &Config) {
+    /// The periodic safety check. Returns the closing sessions it gave up on
+    /// (see `CLOSE_GIVE_UP_EXTRA_MS`), for the caller to log.
+    pub fn tick(&mut self, now: i64, cfg: &Config) -> Vec<Closing> {
         self.settle(now, cfg);
         let exposure = self.exposure();
         if exposure > 0 && !self.room_for(exposure, STOP_HEADROOM_MS, now, cfg) {
@@ -611,6 +630,21 @@ impl State {
             self.drop_viewer(&k, now);
         }
         self.prune_stops(now);
+        let limit = cfg.max_stream_ms + CLOSE_GIVE_UP_EXTRA_MS;
+        let (given_up, keep) = std::mem::take(&mut self.closing)
+            .into_iter()
+            .partition(|c| now - c.since > limit);
+        self.closing = keep;
+        given_up
+    }
+
+    /// The SFU refused a close because the session isn't connected. Returns
+    /// true once the session has been dropped (see `NOT_READY_GIVE_UP_MS`).
+    pub fn close_not_ready(&mut self, session_id: &str, now: i64) -> bool {
+        let before = self.closing.len();
+        self.closing
+            .retain(|c| !(c.session_id == session_id && now - c.since > NOT_READY_GIVE_UP_MS));
+        self.closing.len() != before
     }
 
     /// Record which mids of a closing session are now closed.
@@ -768,7 +802,7 @@ mod tests {
                 .contains("4 people are already live")
         );
         // A starting (not yet confirmed) stream holds a slot too.
-        s.end_stream("a@x.co", T0, &cfg());
+        s.end_stream("a@x.co", "pub-t0", T0, &cfg());
         s.begin_publish("d@x.co", "d", "t5", T0, &cfg()).unwrap();
         assert!(go_live(&mut s, "late@x.co", "t9", T0).is_err());
     }
@@ -793,15 +827,86 @@ mod tests {
         go_live(&mut s, "bea@x.co", "s2", T0).unwrap();
         join_stream(&mut s, "f@x.co", "s1", "v1", T0).unwrap();
         join_stream(&mut s, "g@x.co", "s2", "v2", T0).unwrap();
-        s.end_stream("bea@x.co", T0 + 1, &cfg());
+        s.end_stream("bea@x.co", "pub-s2", T0 + 1, &cfg());
         assert_eq!(closing_ids(&s), vec!["pub-s2", "v2"]);
         assert!(s.is_live("s1") && s.owns_viewer("f@x.co", "v1"));
         let st = s.status(T0 + 1, &cfg(), None);
         assert_eq!(st.stops["s2"], "stopped by the streamer");
         assert!(!st.stops.contains_key("s1"));
         // Someone who isn't live can't stop anything.
-        s.end_stream("f@x.co", T0 + 2, &cfg());
+        s.end_stream("f@x.co", "pub-s1", T0 + 2, &cfg());
         assert!(s.is_live("s1"));
+    }
+
+    #[test]
+    fn a_replaced_page_cannot_stop_the_new_stream() {
+        let mut s = live();
+        go_live(&mut s, "matt@x.co", "s2", T0 + 1).unwrap(); // restarted in another tab
+        // The old tab finds out and says stop, with its own (dead) session.
+        s.end_stream("matt@x.co", "pub-s1", T0 + 2, &cfg());
+        assert!(s.is_live("s2"));
+        // The new tab's stop does end it.
+        s.end_stream("matt@x.co", "pub-s2", T0 + 3, &cfg());
+        assert!(s.streams.is_empty());
+    }
+
+    #[test]
+    fn a_refused_restart_leaves_the_running_stream_alone() {
+        let mut s = live();
+        join(&mut s, "f@x.co", "v1", T0).unwrap();
+        // Room for what is connected to carry on, but not to admit anything new.
+        s.buckets.insert(day_of(T0), 698.0);
+        assert!(
+            go_live(&mut s, "matt@x.co", "s2", T0 + 1)
+                .unwrap_err()
+                .0
+                .contains("budget")
+        );
+        assert!(s.is_live("s1") && s.owns_viewer("f@x.co", "v1"));
+        assert!(s.closing.is_empty());
+        // Being at the stream limit doesn't stop someone replacing their own stream.
+        let mut s = live();
+        for (i, e) in ["a", "b", "c"].iter().enumerate() {
+            go_live(&mut s, &format!("{e}@x.co"), &format!("t{i}"), T0).unwrap();
+        }
+        go_live(&mut s, "matt@x.co", "s2", T0 + 1).unwrap();
+        assert_eq!(s.streams.len(), 4);
+    }
+
+    #[test]
+    fn closes_that_never_succeed_are_given_up_eventually() {
+        let mut s = live();
+        join(&mut s, "f@x.co", "v1", T0).unwrap();
+        s.leave("f@x.co", "v1", T0, &cfg());
+        // "Not connected" is retried for five minutes, then dropped.
+        assert!(!s.close_not_ready("v1", T0 + 4 * MIN));
+        assert_eq!(closing_ids(&s), vec!["v1"]);
+        assert!(s.close_not_ready("v1", T0 + 5 * MIN + 1));
+        assert!(s.closing.is_empty());
+        // Any other failure keeps being charged until two hours past the
+        // longest possible stream, then is handed back for logging.
+        let mut s = live();
+        join(&mut s, "f@x.co", "v1", T0).unwrap();
+        s.leave("f@x.co", "v1", T0, &cfg());
+        let mut t = T0;
+        let mut given_up = vec![];
+        while t < T0 + 361 * MIN {
+            t += TICK_MS;
+            s.heartbeat("matt@x.co", "pub-s1", t, &cfg());
+            given_up.extend(s.tick(t, &cfg()));
+            if t <= T0 + 360 * MIN {
+                assert!(given_up.is_empty(), "gave up too early at {t}");
+            }
+        }
+        // The feed (closing for six hours) has been given up. The publisher
+        // session, stopped at the four-hour limit, is still being retried.
+        assert_eq!(given_up[0].session_id, "v1");
+        assert!(s.closing.iter().all(|c| c.session_id == "pub-s1"));
+        let before = window_total(&s.buckets, t);
+        assert!(
+            (before - 4.5 * 6.0 - 4.5 * 2.0).abs() < 0.2,
+            "charged {before}"
+        );
     }
 
     #[test]
@@ -867,7 +972,7 @@ mod tests {
     fn view_completing_after_stream_ended_is_closed() {
         let mut s = live();
         let t = s.begin_view("f@x.co", "s1", "p", T0, &cfg()).unwrap();
-        s.end_stream("matt@x.co", T0 + 1, &cfg());
+        s.end_stream("matt@x.co", "pub-s1", T0 + 1, &cfg());
         assert!(!s.complete_view(
             "p",
             "v1".into(),
@@ -1227,7 +1332,7 @@ mod tests {
         let mut s = live();
         go_live(&mut s, "bea@x.co", "s2", T0).unwrap();
         join(&mut s, "a@x.co", "v1", T0).unwrap();
-        s.end_stream("bea@x.co", T0 + 1, &cfg());
+        s.end_stream("bea@x.co", "pub-s2", T0 + 1, &cfg());
         s.settle(T0 + MIN, &cfg());
         // A value that prints exactly; float formatting isn't what this test is about.
         s.buckets.insert(day_of(T0), 1.5);
