@@ -32,6 +32,9 @@ ALLOWED_USERS = '@ALLOWED_USERS@'
 # Money safety. Budget is for a rolling 31 days; Cloudflare's free allowance is 1,000 GB/month.
 BUDGET_GB = "700"
 ACCOUNTING_MBPS = "10"
-MAX_VIEWERS = "6"
-MAX_SESSIONS_PER_EMAIL = "2"
+# Streams live at once (one per person), feeds (one person receiving one
+# stream) across all streams, and feeds one person may have at once.
+MAX_STREAMS = "4"
+MAX_FEEDS = "12"
+MAX_FEEDS_PER_PERSON = "4"
 MAX_STREAM_MINUTES = "240"

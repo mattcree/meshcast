@@ -36,7 +36,7 @@
 "use strict";
 const ICE = [{ urls: "stun:stun.cloudflare.com:3478" }];
 const $ = (id) => document.getElementById(id);
-let pc = null, sessionId = null, beat = null, poll = null;
+let pc = null, sessionId = null, streamId = null, beat = null, poll = null;
 
 async function api(path, body) {
   const res = await fetch(path, body === undefined ? { cache: "no-store" } : {
@@ -54,8 +54,9 @@ async function check() {
     const s = await api("/api/status");
     $("dot").className = s.live ? "dot live" : "dot";
     if (sessionId) return;
+    streamId = s.live ? s.streams[0].id : null;
     $("watch").hidden = !s.live;
-    msg(s.live ? `Live now · ${s.viewers}/${s.max_viewers} watching` : "Not live right now. This page checks every 20 seconds.");
+    msg(s.live ? `${s.streams[0].name} is live · ${s.streams[0].viewers} watching` : "Not live right now. This page checks every 20 seconds.");
   } catch (e) { msg(e.message); }
 }
 
@@ -69,7 +70,7 @@ async function watch() {
   $("watch").disabled = true;
   msg("Connecting…");
   try {
-    const res = await api("/api/watch", {});
+    const res = await api("/api/watch", { stream: streamId });
     sessionId = res.session_id;
     pc = new RTCPeerConnection({ iceServers: ICE, bundlePolicy: "max-bundle" });
     const ms = new MediaStream();
@@ -96,8 +97,9 @@ async function heartbeat() {
   if (!sessionId) return;
   try {
     const s = await api("/api/heartbeat", { session_id: sessionId });
-    if (s.ended) return leave(`Stream ended${s.last_stop ? `: ${s.last_stop.reason}` : ""}.`);
-    msg(`Watching · ${s.viewers}/${s.max_viewers} watching`);
+    if (s.ended) return leave(`Stream ended${s.stops[streamId] ? `: ${s.stops[streamId]}` : ""}.`);
+    const cur = s.streams.find((x) => x.id === streamId);
+    msg(`Watching ${cur ? cur.name : ""} · ${cur ? cur.viewers : 0} watching`);
   } catch (e) { msg(e.message); }
 }
 

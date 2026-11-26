@@ -63,7 +63,7 @@ const PRESETS = {
 };
 const ICE = [{ urls: "stun:stun.cloudflare.com:3478" }];
 const $ = (id) => document.getElementById(id);
-let pc = null, stream = null, sessionId = null, beat = null, endsAt = 0, watchUrl = "";
+let pc = null, stream = null, sessionId = null, streamId = null, beat = null, endsAt = 0, watchUrl = "";
 
 async function api(path, body) {
   const res = await fetch(path, body === undefined ? { cache: "no-store" } : {
@@ -84,8 +84,9 @@ async function refreshStatus() {
   try {
     const s = await api("/api/status");
     watchUrl = s.watch_url; $("link").textContent = watchUrl;
-    $("budget").textContent = `Usage this month (rolling 31 days): ${s.used_gb} GB of the ${s.budget_gb} GB safety budget.`;
-    if (s.last_stop && !sessionId) $("budget").textContent += ` Last stream ended: ${s.last_stop.reason}.`;
+    const others = s.streams.filter((x) => !x.mine).map((x) => x.name);
+    $("budget").textContent = `Usage this month (rolling 31 days): ${s.used_gb} GB of the ${s.budget_gb} GB safety budget.`
+      + (others.length ? ` Live now: ${others.join(", ")}.` : "");
   } catch (e) { showStartError(e.message); }
 }
 
@@ -148,7 +149,7 @@ async function goLive(presetName) {
       sdp: pc.localDescription.sdp,
       tracks: tracks.map(({ t, trackName }) => ({ mid: t.mid, track_name: trackName })),
     });
-    sessionId = res.session_id; endsAt = res.ends_at;
+    sessionId = res.session_id; streamId = res.stream; endsAt = res.ends_at;
     await pc.setRemoteDescription({ type: "answer", sdp: res.answer });
   } catch (e) {
     stop(e.message, true);
@@ -164,9 +165,10 @@ async function heartbeat() {
   if (Date.now() >= endsAt) return stop("Maximum stream length reached.");
   try {
     const s = await api("/api/heartbeat", { session_id: sessionId });
-    if (s.ended) return stop(`Stream ended: ${s.last_stop ? s.last_stop.reason : "stopped by the server"}.`);
+    if (s.ended) return stop(`Stream ended: ${s.stops[streamId] || "stopped by the server"}.`);
     const mins = Math.max(0, Math.round((endsAt - Date.now()) / 60000));
-    setStatus(`Live${$("note").hidden ? " with sound" : " (no sound)"} · ${s.viewers}/${s.max_viewers} watching · auto-stops in ${mins} min`, "ok");
+    const mine = s.streams.find((x) => x.mine);
+    setStatus(`Live${$("note").hidden ? " with sound" : " (no sound)"} · ${mine ? mine.viewers : 0} watching · auto-stops in ${mins} min`, "ok");
   } catch (e) {
     setStatus(`${e.message}`, "err");
   }

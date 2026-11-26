@@ -192,7 +192,7 @@ async fn handle(mut req: Request, env: &Env) -> Result<Response> {
         });
     }
     if req.method() == Method::Get && path == "/api/status" {
-        let (mut v, _) = call_do(env, "status", json!({})).await?;
+        let (mut v, _) = call_do(env, "status", json!({ "email": email })).await?;
         v["watch_url"] = json!(format!("https://{}/", var(env, "VIEWER_HOST")?));
         return json_resp(&v, 200);
     }
@@ -233,6 +233,9 @@ async fn handle(mut req: Request, env: &Env) -> Result<Response> {
     if matches!(op, "heartbeat" | "answer" | "leave") && !valid_session_id(body.get("session_id")) {
         return json_resp(&json!({ "error": "bad request" }), 400);
     }
+    if op == "watch" && !valid_stream_id(body.get("stream")) {
+        return json_resp(&json!({ "error": "bad request" }), 400);
+    }
     // The identity comes from the verified token, never from the client.
     body["email"] = json!(email);
     let (v, status) = call_do(env, op, body).await?;
@@ -248,6 +251,15 @@ fn valid_session_id(v: Option<&Value>) -> bool {
         (8..=128).contains(&s.len())
             && s.bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    })
+}
+
+/// Stream ids are ours: 24 lowercase hex characters.
+fn valid_stream_id(v: Option<&Value>) -> bool {
+    v.and_then(Value::as_str).is_some_and(|s| {
+        s.len() == 24
+            && s.bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
     })
 }
 
@@ -539,6 +551,29 @@ struct EmailBody {
     email: String,
 }
 
+#[derive(Deserialize)]
+struct WatchBody {
+    email: String,
+    stream: String,
+}
+
+/// What other people see instead of an email address: its part before the `@`.
+fn display_name(email: &str) -> String {
+    let name: String = email
+        .split('@')
+        .next()
+        .unwrap_or_default()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+        .take(24)
+        .collect();
+    if name.is_empty() {
+        "someone".into()
+    } else {
+        name
+    }
+}
+
 fn refusal(msg: impl Into<String>) -> Result<Response> {
     Ok(Response::from_json(&json!({ "error": msg.into() }))?.with_status(409))
 }
@@ -556,19 +591,25 @@ impl Broadcast {
         Ok(Config {
             budget_gb: num("BUDGET_GB")?,
             mbps: num("ACCOUNTING_MBPS")?,
-            max_viewers: num("MAX_VIEWERS")? as u32,
-            max_per_email: num("MAX_SESSIONS_PER_EMAIL")? as u32,
+            max_streams: num("MAX_STREAMS")? as u32,
+            max_feeds: num("MAX_FEEDS")? as u32,
+            max_per_email: num("MAX_FEEDS_PER_PERSON")? as u32,
             max_stream_ms: (num("MAX_STREAM_MINUTES")? * 60_000.0) as i64,
         })
     }
 
+    /// Every caller saves afterwards, which also persists a migration.
     async fn load(&self) -> Result<policy::State> {
-        Ok(self
+        let mut st: policy::State = self
             .state
             .storage()
             .get(STATE_KEY)
             .await?
-            .unwrap_or_else(|| policy::State::new(now_ms())))
+            .unwrap_or_else(|| policy::State::new(now_ms()));
+        if st.migrate(now_ms()) {
+            console_log!("migrated state from the single-stream version");
+        }
+        Ok(st)
     }
 
     async fn save(&self, st: &policy::State) -> Result<()> {
@@ -605,15 +646,10 @@ impl Broadcast {
         }
     }
 
-    fn random_id() -> String {
+    fn random_hex() -> Result<String> {
         let mut b = [0u8; 12];
-        if getrandom::getrandom(&mut b).is_err() {
-            return format!("pending-{}", now_ms());
-        }
-        format!(
-            "pending-{}",
-            b.iter().map(|x| format!("{x:02x}")).collect::<String>()
-        )
+        getrandom::getrandom(&mut b).map_err(|e| format!("no randomness: {e}"))?;
+        Ok(b.iter().map(|x| format!("{x:02x}")).collect())
     }
 
     async fn op(&self, op: &str, body: &str) -> Result<Response> {
@@ -621,8 +657,9 @@ impl Broadcast {
         let mut st = self.load().await?;
         let resp = match op {
             "status" => {
+                let b: EmailBody = serde_json::from_str(body)?;
                 st.settle(now_ms(), &cfg);
-                Response::from_json(&st.status(now_ms(), &cfg))
+                Response::from_json(&st.status(now_ms(), &cfg, Some(&b.email)))
             }
             "publish" => return self.publish(st, &cfg, body).await,
             "stop" => {
@@ -654,7 +691,7 @@ impl Broadcast {
             "heartbeat" => {
                 let b: SessionBody = serde_json::from_str(body)?;
                 let alive = st.heartbeat(&b.email, &b.session_id, now_ms(), &cfg);
-                let mut v = serde_json::to_value(st.status(now_ms(), &cfg))?;
+                let mut v = serde_json::to_value(st.status(now_ms(), &cfg, Some(&b.email)))?;
                 v["ended"] = json!(!alive);
                 Response::from_json(&v)
             }
@@ -683,7 +720,8 @@ impl Broadcast {
             return refusal("bad tracks");
         }
         let now = now_ms();
-        if let Err(r) = st.begin_publish(&b.email, now, cfg) {
+        let stream_id = Self::random_hex()?;
+        if let Err(r) = st.begin_publish(&b.email, &display_name(&b.email), &stream_id, now, cfg) {
             self.drain_closing(&mut st).await;
             self.save(&st).await?;
             return refusal(r.0);
@@ -702,17 +740,17 @@ impl Broadcast {
         match result {
             Ok((sid, answer)) => {
                 let mids = tracks.iter().map(|(m, _)| m.clone()).collect();
-                let ok = st.complete_publish(&b.email, sid.clone(), mids, names, now_ms());
+                let ok = st.complete_publish(&stream_id, sid.clone(), mids, names, now_ms());
                 self.save(&st).await?;
                 if !ok {
                     return refusal("stream start was cancelled");
                 }
                 Response::from_json(
-                    &json!({ "session_id": sid, "answer": answer, "ends_at": now + cfg.max_stream_ms }),
+                    &json!({ "session_id": sid, "stream": stream_id, "answer": answer, "ends_at": now + cfg.max_stream_ms }),
                 )
             }
             Err(e) => {
-                st.abort_publish(&b.email);
+                st.abort_publish(&stream_id);
                 self.save(&st).await?;
                 Err(e.into())
             }
@@ -720,9 +758,9 @@ impl Broadcast {
     }
 
     async fn watch(&self, mut st: policy::State, cfg: &Config, body: &str) -> Result<Response> {
-        let b: EmailBody = serde_json::from_str(body)?;
-        let placeholder = Self::random_id();
-        let ticket = match st.begin_view(&b.email, &placeholder, now_ms(), cfg) {
+        let b: WatchBody = serde_json::from_str(body)?;
+        let placeholder = format!("pending-{}", Self::random_hex()?);
+        let ticket = match st.begin_view(&b.email, &b.stream, &placeholder, now_ms(), cfg) {
             Ok(t) => t,
             Err(r) => {
                 self.save(&st).await?;
