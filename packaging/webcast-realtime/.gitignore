@@ -4,3 +4,4 @@
 wrangler.toml
 .dev.vars
 .wrangler/
+spike/results/

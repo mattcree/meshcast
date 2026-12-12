@@ -1,0 +1,18 @@
+# Rendered into wrangler.toml (git-ignored) by deploy.sh. Throwaway spike; see README.md.
+name = "webcast-spike"
+main = "src/index.js"
+compatibility_date = "2026-11-01"
+
+# workers.dev only: nothing is attached to the webcast domain. Every route
+# needs the x-spike-key header, so a stranger who finds the URL gets a 404
+# without touching a Durable Object.
+workers_dev = true
+preview_urls = false
+
+[[durable_objects.bindings]]
+name = "ROOM"
+class_name = "Room"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["Room"]
