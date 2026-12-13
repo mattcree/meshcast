@@ -6,7 +6,7 @@ A throwaway Worker for step 0 of the Worker-relay design ("Webcast Relay Design"
 |---|---|---|---|
 | **G1** | Does a WebSocket upgrade carry an Access JWT the Worker can verify (header or cookie)? Does Access refuse an upgrade with no login? | the page on `SPIKE_HOST`, then `g1.mjs` | No JWT on a logged-in upgrade |
 | **G2** | Can the room read each viewer's `bufferedAmount` on hibernatable sockets, and does it rise when a viewer stops reading behind Cloudflare's edge? | `g2.mjs` | It stays 0 for the stalled viewer |
-| **G3** | Do incoming messages count 1:1 or 20:1 against the Free request pool? | `g3.mjs` | Done 12 December: **20:1** (below) |
+| **G3** | Do incoming messages count 1:1 or 20:1 against the Free request pool? | `g3.mjs` | Run 12 December: **consistent with 20:1, not proven** (below); repeat at 2 million messages (design step 0b) |
 | **G4** | What is the Free CPU limit per message, and what happens past it? What does a 1 MiB fan-out to 8 viewers really cost? | `g4.mjs`, then `analytics.sh cpu` | p99.9 CPU at 4 viewers above half the observed limit |
 | also | `request.cf.country`; the subprotocol echo on a 101; whether a silent socket is cut by an edge idle timeout | `misc.mjs` | (informs the design) |
 | also | Does a deploy with `--durable-objects-code-update-mode immediate` cut open sockets at once? | `redeploy-test.sh` | (informs the off switch) |
@@ -72,7 +72,9 @@ node g2.mjs --url http://127.0.0.1:9190 --key-file <file holding that key> --sec
 
 Locally (workerd 1.20261123.1, 13 December) G2 passed (stalled viewer 15 MiB, slow viewer 8.7 MiB, normal 0), the burn calibration matched within a few per cent (5, 50, 200 and 1,000 ms took 6, 51, 201 and 1,014 ms), the subprotocol was echoed, and the JWT check verified good header and cookie tokens and rejected wrong audience, issuer and expiry. Local runs prove the scripts, not the platform.
 
-## Results, 13 December 2026: all four gates pass
+## Results, 13 December 2026: G1 and G2 pass, G3 and G4 need a second run
+
+> **Corrected after an adversarial review (13 Dec).** Read these results with the review's corrections: G3 shows only that 135,000 messages were not blocked within 41 minutes, which rules out weights above about 0.74 with prompt enforcement but does not prove 20:1. The handler-time duration was seen only for the 1 KB pump room. The CPU-reset pattern below does not fit a simple "CPU per second" rule (the replacement instance ran 7.9 s and 32 s), so its trigger is unknown. The fan-out CPU figures come from one run of 30 messages. **The Cloudflare analytics behind several figures were not saved to `results/` before the spike was deleted and can no longer be re-checked**; the next run saves them first. The design's step 0b (G3 at 2 million messages, a real-shaped room for duration and resets, G1 in Chrome) settles what is open.
 
 Run from 00:45 to 01:15 UTC against production (Workers Free, London). Firefox for the browser part.
 
@@ -80,7 +82,7 @@ Run from 00:45 to 01:15 UTC against production (Workers Free, London). Firefox f
 |---|---|
 | **G1** Access JWT on upgrades | **Pass.** Upgrades with no cookie, a junk cookie or a junk header all got `302` to the Access login and never reached the Worker. A logged-in same-origin upgrade carried the JWT **both** as `Cf-Access-Jwt-Assertion` and as the `CF_Authorization` cookie (identical), and both verified: signature, issuer, the app's audience, expiry. `Origin` and `Sec-Fetch-Site: same-origin` arrived. The cross-site page (workers.dev to the spike host) failed with 1006 and never reached the Worker: the `SameSite=Lax` cookie is not sent on a cross-site WebSocket, so Access refuses it. |
 | **G2** `bufferedAmount` | **Pass.** A number on hibernatable sockets, read from the room. At 1 MiB/s: the stalled viewer's backlog rose about 1 MiB a second (after about 4.7 MiB was absorbed by the edge and the kernel) until the room held it at the 16 MiB cap; the 2 Mbit/s viewer rose the same way; the normal viewer stayed at 0. |
-| **G3** message counting | **20:1** (12 December, below). |
+| **G3** message counting | **Consistent with 20:1, not proven** (12 December, below). |
 | **G4** CPU | **Pass**, with a finding. One message may use about 30 s of CPU: the 35 s burn was killed at 32.5 s (`exceededResources`, one `exceededCpu` error, every socket closed 1006). Bursts of 1.5 s and 7.9 s completed. **But a room is reset (every socket 1006, new instance) shortly after it has used roughly 0.5 to 1.5 s of CPU within a few seconds**, reproducibly: one "1 s" burn, one "500 ms" burn, or a third "200 ms" burn two seconds apart. Analytics do not label these as CPU errors; they show only as disconnects. Real fan-out, 1 MiB to 8 viewers: **p50 5.6 ms, p99 11.7 ms** CPU per message (about 0.7 ms per MiB sent). |
 | Country | `request.cf.country` and `CF-IPCountry` both present (GB). |
 | Subprotocol | The 101 carries `Sec-WebSocket-Protocol: webcast.v1` back to the client. |
@@ -105,7 +107,7 @@ The spike Worker, its Durable Objects, the custom domain, its DNS record, the Ac
 
 `g3.mjs` pumps 135,000 1 KB messages into one Durable Object and, every 30 s until 00:00 UTC, makes a fresh Durable Object request and a fresh upgrade. Raw counting shows up as those probes failing once the day's requests pass 100,000. A pump that keeps going proves nothing on its own; the probes are the evidence, together with `analytics.sh` showing more than 100,000 raw requests for the day.
 
-## Result, 12 December 2026: 20:1 on Free
+## Result, 12 December 2026: consistent with 20:1 (not proven)
 
 Run from 23:13 to 00:00 UTC, at 300 messages a second rather than 150, so it fitted before the daily reset.
 
@@ -118,7 +120,7 @@ Run from 23:13 to 00:00 UTC, at 300 messages a second rather than 150, so it fit
 | Duration | 6.4 s active time for 7.5 minutes of pumping, about 0.8 GB-s: handler time, not wall clock |
 | CPU | 3.1 s in total, about 0.02 ms per message |
 
-This meets the design's rule: no probe failed and analytics show more than 100,000 raw requests, so **`MSG_WEIGHT` = 0.05**. Duration is billed by handler time with the Hibernation API, so the pessimistic `ROOM_HOURS_MAX` (22 wall-clock DO-hours) can be relaxed.
+This met the rule written beforehand (no probe failed and analytics showed more than 100,000 raw requests), but the review showed that rule was too weak: at 20:1 the run counted only about 6,750, so any weight below about 0.74 fits, as does raw counting enforced more than 41 minutes late. **`MSG_WEIGHT` stays 1.0 until a run of 2 million messages early in a UTC day.** Duration is billed by handler time with the Hibernation API, so the pessimistic `ROOM_HOURS_MAX` (22 wall-clock DO-hours) can be relaxed.
 
 With the design's per-stream-hour table at 250 ms bundling and 20:1 counting, a stream costs about 1,700 requests an hour, mostly status polls, plus about 950 for each further concurrent stream. Under `QUOTA_SOFT` that is about 40 hours for one stream, or about 15 hours with four streams at once.
 
