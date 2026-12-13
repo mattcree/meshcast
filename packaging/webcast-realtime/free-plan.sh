@@ -34,12 +34,28 @@ check_free_plan() {
 	# Refuse a price above zero, any component that bills by usage (Cloudflare
 	# lists those with no price at all: seen on the Realtime subscription,
 	# 2026-12-13), a priced component that is switched on, or a "paid" plan id.
-	local paid
-	paid=$(jq -r '.result[] | select(.state != "Cancelled" and .state != "Expired") |
+	#
+	# One exception, warned about: a $0 subscription for a product other than
+	# Workers that is already cancelled for the end of its period (the
+	# Realtime subscription, cancelled 2026-12-13, runs to 2026-12-25). This
+	# Worker cannot use such a product (check_bindings), and the scoped token
+	# cannot create one. Workers Paid is never excepted: until its period ends
+	# the account would still bill Workers usage.
+	local billable='select(.state != "Cancelled" and .state != "Expired") |
 		select((.price // 0) > 0
 			or ((.rate_plan.id // "") | test("paid|payg|workers"; "i"))
-			or any(.component_values[]?; .kind == "usage" or ((.price // 0) > 0 and (.value // 0) > 0))) |
-		(.rate_plan.public_name // .rate_plan.id // .id)' <<<"$body")
+			or any(.component_values[]?; .kind == "usage" or ((.price // 0) > 0 and (.value // 0) > 0)))'
+	local ending='.cancel_at_period_end == true and (.price // 0) == 0
+		and ((.rate_plan.id // "") + " " + (.rate_plan.public_name // "") | test("workers"; "i") | not)'
+	local paid winding
+	paid=$(jq -r ".result[] | $billable | select(($ending) | not) |
+		(.rate_plan.public_name // .rate_plan.id // .id)" <<<"$body")
+	winding=$(jq -r ".result[] | $billable | select($ending) |
+		\"\\(.rate_plan.public_name // .rate_plan.id // .id), until \\(.current_period_end // \"?\")\"" <<<"$body")
+	if [[ -n $winding ]]; then
+		echo "warning: usage-billed subscriptions already cancelled, still active until their period ends:" >&2
+		echo "         ${winding//$'\n'/$'\n'         }" >&2
+	fi
 	[[ -z $paid ]] || die "the account has paid or usage-billed subscriptions:
        ${paid//$'\n'/$'\n'       }
        This Worker is only safe on Workers Free. Deploy refused."
