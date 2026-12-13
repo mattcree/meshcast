@@ -31,11 +31,14 @@ check_free_plan() {
 	jq -r '.result[] | select(.state != "Cancelled" and .state != "Expired") |
 		"      \(.rate_plan.public_name // .rate_plan.id // "?") [\(.state)] \(.price // 0) \(.currency // "") \(.frequency // "")"' <<<"$body"
 
-	# Refuse a price above zero, or any priced component that bills by usage
-	# or is switched on.
+	# Refuse a price above zero, any component that bills by usage (Cloudflare
+	# lists those with no price at all: seen on the Realtime subscription,
+	# 2026-12-13), a priced component that is switched on, or a "paid" plan id.
 	local paid
 	paid=$(jq -r '.result[] | select(.state != "Cancelled" and .state != "Expired") |
-		select((.price // 0) > 0 or any(.component_values[]?; (.price // 0) > 0 and (.kind == "usage" or (.value // 0) > 0))) |
+		select((.price // 0) > 0
+			or ((.rate_plan.id // "") | test("paid|payg|workers"; "i"))
+			or any(.component_values[]?; .kind == "usage" or ((.price // 0) > 0 and (.value // 0) > 0))) |
 		(.rate_plan.public_name // .rate_plan.id // .id)' <<<"$body")
 	[[ -z $paid ]] || die "the account has paid or usage-billed subscriptions:
        ${paid//$'\n'/$'\n'       }
