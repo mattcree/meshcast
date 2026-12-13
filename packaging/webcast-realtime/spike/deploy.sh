@@ -1,9 +1,26 @@
 #!/usr/bin/env bash
-# Deploy the throwaway G3 spike Worker ("webcast-spike", workers.dev only).
+# Deploy the throwaway spike Worker ("webcast-spike"): workers.dev gated by a key,
+# plus SPIKE_HOST behind the spike's own Access app (run ./access.sh first).
 # Generates the gate key in ~/.config/webcast/spike-key on first run (mode 600,
 # never printed) and uploads it as the SPIKE_KEY secret. Undo with ./delete.sh.
+#
+#   ./deploy.sh                 deploy and check every gate
+#   ./deploy.sh --immediate     same, with --durable-objects-code-update-mode immediate
+#                               (redeploy-test.sh uses it)
 cd "$(dirname "$0")"
 . ./lib.sh
+
+# shellcheck source=../free-plan.sh
+. ../free-plan.sh
+say "Checking the account is on the free plan"
+check_free_plan
+
+# The custom hostname goes up only behind its Access app, and only that app's.
+[[ -f $SPIKE_ENV ]] || die "no $SPIKE_ENV: run ./access.sh first"
+# shellcheck disable=SC1090
+. "./$SPIKE_ENV"
+live_aud=$(cfapi GET "/accounts/$ACCOUNT_ID/access/apps?per_page=100" | jq -r --arg d "$SPIKE_HOST" '.[] | select(.domain == $d) | .aud' | head -n1)
+[[ -n $live_aud && $live_aud == "${SPIKE_AUD:-}" ]] || die "no Access app for $SPIKE_HOST matching $SPIKE_ENV: run ./access.sh"
 
 if [[ ! -s $KEY_FILE ]]; then
 	say "Generating the spike key in $KEY_FILE"
@@ -12,22 +29,31 @@ if [[ ! -s $KEY_FILE ]]; then
 fi
 [[ $(stat -c %a "$KEY_FILE") == 600 ]] || die "$KEY_FILE must be mode 600"
 
-# shellcheck source=../free-plan.sh
-. ../free-plan.sh
-say "Checking the account is on the free plan"
-check_free_plan
-
-cp wrangler.toml.template wrangler.toml
+url=$(spike_url)
+routes="routes = [ { pattern = \"$SPIKE_HOST\", custom_domain = true } ]"
+python3 - "$routes" "$SPIKE_HOST" "$TEAM_DOMAIN" "$SPIKE_AUD" "$url/g1/cross" <<'PY' >wrangler.toml
+import re, sys
+routes, host, team, aud, cross = sys.argv[1:]
+s = open("wrangler.toml.template").read()
+for k, v in {"@ROUTES@": routes, "@SPIKE_HOST@": host, "@TEAM_DOMAIN@": team, "@SPIKE_AUD@": aud, "@CROSS_URL@": cross}.items():
+    s = s.replace(k, v)
+assert not re.search(r"@[A-Z_]+@", s), "unfilled placeholder"
+print(s, end="")
+PY
 check_bindings wrangler.toml
+
 say "Deploying $NAME"
-wr deploy
+if [[ ${1:-} == --immediate ]]; then
+	wr deploy --durable-objects-code-update-mode immediate
+else
+	wr deploy
+fi
 say "Uploading the spike key as a Worker secret"
 tr -d '[:space:]' <"$KEY_FILE" | wr secret put SPIKE_KEY >/dev/null
 
-url=$(spike_url)
-say "Checking the gate"
+say "Checking the gates"
 code=$(curl -s -o /dev/null -w '%{http_code}' "$url/probe")
-[[ $code == 404 ]] || die "unkeyed request got $code, expected 404"
+[[ $code == 404 ]] || die "unkeyed workers.dev request got $code, expected 404"
 for _ in 1 2 3 4 5 6; do
 	code=$(curl -s -o /dev/null -w '%{http_code}' -H @<(printf 'x-spike-key: %s\n' "$(tr -d '[:space:]' <"$KEY_FILE")") "$url/probe")
 	[[ $code == 200 ]] && break
@@ -35,9 +61,26 @@ for _ in 1 2 3 4 5 6; do
 done
 [[ $code == 200 ]] || die "keyed probe got $code, expected 200"
 
+# Without a login, SPIKE_HOST must answer with Access's redirect, never our page.
+# A new custom domain can take a minute or two to get its certificate.
+for _ in $(seq 24); do
+	resp=$(curl -s -o /dev/null -w '%{http_code} %{redirect_url}' "https://$SPIKE_HOST/") || resp="000"
+	[[ $resp != 000* ]] && break
+	sleep 5
+done
+read -r code redirect <<<"$resp"
+if [[ $code == 200 ]]; then
+	say "UNPROTECTED: https://$SPIKE_HOST/ answered 200 without a login. Detaching it now."
+	./detach.sh
+	die "Access is not protecting $SPIKE_HOST"
+fi
+[[ $code == 30? && $redirect == https://*.cloudflareaccess.com/* ]] ||
+	echo "warning: https://$SPIKE_HOST/ answered $code (${redirect:-no redirect}); expected a redirect to the Access login" >&2
+
 cat <<EOF
 
-Deployed: $url
-Run the test (from this directory):
-  node g3.mjs --url $url --start 21:00
+Deployed.
+  workers.dev:  $url   (key-gated; for the node runners)
+  G1 page:      https://$SPIKE_HOST/   (log in with your email code)
+See README.md for the run order.
 EOF

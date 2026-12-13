@@ -9,6 +9,29 @@
 cd "$(dirname "$0")"
 . ./lib.sh
 
+#   ./analytics.sh cpu <object-id> <from> <to>
+#
+# CPU per invocation (each WebSocket message is one) for one Durable Object in a
+# time window, as g4.mjs prints it. Times are ISO, e.g. 2026-12-13T21:00:00Z.
+if [[ ${1:-} == cpu ]]; then
+	[[ ${2:-} =~ ^[0-9a-f]{64}$ ]] || die "object id must be 64 hex characters"
+	ts_re='^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$'
+	[[ ${3:-} =~ $ts_re && ${4:-} =~ $ts_re ]] || die "times must look like 2026-12-13T21:00:00Z"
+	# shellcheck disable=SC2016 # GraphQL variables, not shell
+	q='query($a:String!,$o:String!,$s:Time!,$e:Time!){viewer{accounts(filter:{accountTag:$a}){
+	 g:durableObjectsInvocationsAdaptiveGroups(limit:20,filter:{objectId:$o,datetime_geq:$s,datetime_lt:$e}){
+	  dimensions{status}
+	  sum{requests errors wallTime}
+	  quantiles{cpuTimeP50 cpuTimeP90 cpuTimeP99 cpuTimeP999 wallTimeP50 wallTimeP99}}}}}'
+	jq -n --arg q "$q" --arg a "$ACCOUNT_ID" --arg o "$2" --arg s "$3" --arg e "$4" '{query:$q,variables:{a:$a,o:$o,s:$s,e:$e}}' |
+		cf /graphql -H 'content-type: application/json' --data @- |
+		jq 'if .errors then .errors else .data.viewer.accounts[0].g | map({
+		  status: .dimensions.status, requests: .sum.requests, errors: .sum.errors,
+		  cpu_ms: (.quantiles | {p50: (.cpuTimeP50/1000), p90: (.cpuTimeP90/1000), p99: (.cpuTimeP99/1000), p999: (.cpuTimeP999/1000)}),
+		  wall_ms: (.quantiles | {p50: (.wallTimeP50/1000), p99: (.wallTimeP99/1000)})}) end'
+	exit
+fi
+
 day=${1:-$(date -u +%F)}
 [[ $day =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || die "date must be YYYY-MM-DD"
 

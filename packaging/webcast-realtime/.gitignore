@@ -5,3 +5,4 @@ wrangler.toml
 .dev.vars
 .wrangler/
 spike/results/
+spike/spike.env

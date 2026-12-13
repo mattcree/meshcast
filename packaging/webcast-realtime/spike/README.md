@@ -1,52 +1,80 @@
-# Spike: how Workers Free counts WebSocket messages (gate G3)
+# Spike: Workers Free platform checks (step 0)
 
-A throwaway test for step 0 of the Worker-relay design ("Webcast Relay Design", section 11, gate G3). It answers one question. On the Workers Free plan, does each incoming WebSocket message to a Durable Object count as one request against the 100,000-a-day pool, or as 1/20 of one, the ratio Cloudflare documents for billing?
+A throwaway Worker for step 0 of the Worker-relay design ("Webcast Relay Design", section 11). It settles the platform questions the design cannot answer from documentation, before any media code is written. It is not the webcast: it is deployed as `webcast-spike`, never touches the webcast hostnames, and is deleted afterwards.
 
-At one message per 250 ms bundle, that is the difference between about 4 and about 11 stream-hours a day (design, section 6). Cloudflare's pricing page states the 20:1 ratio "for compute requests billing-only" and shows it only on the Paid plan row, so only a test settles it.
+| Gate | Question | Runner | No-go if |
+|---|---|---|---|
+| **G1** | Does a WebSocket upgrade carry an Access JWT the Worker can verify (header or cookie)? Does Access refuse an upgrade with no login? | the page on `SPIKE_HOST`, then `g1.mjs` | No JWT on a logged-in upgrade |
+| **G2** | Can the room read each viewer's `bufferedAmount` on hibernatable sockets, and does it rise when a viewer stops reading behind Cloudflare's edge? | `g2.mjs` | It stays 0 for the stalled viewer |
+| **G3** | Do incoming messages count 1:1 or 20:1 against the Free request pool? | `g3.mjs` | Done 12 December: **20:1** (below) |
+| **G4** | What is the Free CPU limit per message, and what happens past it? What does a 1 MiB fan-out to 8 viewers really cost? | `g4.mjs`, then `analytics.sh cpu` | p99.9 CPU at 4 viewers above half the observed limit |
+| also | `request.cf.country`; the subprotocol echo on a 101; whether a silent socket is cut by an edge idle timeout | `misc.mjs` | (informs the design) |
+| also | Does a deploy with `--durable-objects-code-update-mode immediate` cut open sockets at once? | `redeploy-test.sh` | (informs the off switch) |
+| also | Does detaching the custom domain cut an open socket? | `detach.sh` with the G1 page open | (informs the off switch) |
 
-This Worker is not the webcast. It is deployed as `webcast-spike` on workers.dev, nothing is attached to the webcast domain, and every route needs a random key (`~/.config/webcast/spike-key`, made by `deploy.sh`, mode 600). Requests without the key get a 404 before any Durable Object runs. Delete it when done.
+The room is plain JavaScript and uses the Hibernation API, as the real room will. If the real room ends up in Rust (design section 5, "Language of the room"), G4's CPU figures are a lower bound for it; the limits and behaviour are the platform's either way. The off-config rehearsal (deploying a pre-built `main` with no `[build]`) only means something for the Rust build, so it moves to step 1.
 
-## What it does
+## Safety
 
-`g3.mjs` runs on your PC:
+- **Two ways in, both closed.** On workers.dev every route needs a random key (`~/.config/webcast/spike-key`, made by `deploy.sh`, mode 600) and anything else gets a 404 before a Durable Object runs. The one exception is `/g1/cross`, a static page with no Durable Object behind it. `SPIKE_HOST` (default `spike.<your domain>`) sits behind its own Access app with the go-live policy and the same email-code login. `access.sh` creates the app first; `deploy.sh` refuses to attach the hostname unless that app exists, and detaches it at once if the page answers without a login.
+- **No bill.** `deploy.sh` refuses unless the account is on Workers Free and the config binds nothing billable (`../free-plan.sh`).
+- **Daily pools.** All of it together uses a few thousand Durable Object requests (G3 used 135,000 at 20:1), about 300 MiB of your download (G4 fan-out 240 MiB, G2 about 50 MiB) and about 80 MiB of upload.
+- **CPU breach.** G4 deliberately goes past the documented 30 s limit once. If Cloudflare resets the room, only the spike's room is affected.
 
-- **Pump:** one WebSocket to one Durable Object, 135,000 messages of 1 KB at 150 a second (15 minutes, about 1.2 Mbit/s up). The room counts what it receives and reports back every 1,000. If the socket is cut it retries every 30 s, and each retry is logged.
-- **Probes:** every 30 s, from launch until 00:00 UTC, a fresh request to a second Durable Object and a fresh WebSocket upgrade to a third. Each logs success, or the exact error text and time.
+## Run order
 
-Everything goes to `results/g3-<date>.jsonl` (git-ignored), and a summary is printed at the end.
-
-## Cost and risk
-
-- Workers Free has no billing. Over a limit, Durable Object requests "may fail with an error" until 00:00 UTC.
-- If counting is raw, the pool runs out about 11 minutes into the pump. From then until midnight **every Durable Object on the account fails**. Today that is only the switched-off `webcast` Worker. `mattcree-fyi` uses no Durable Objects and is not affected.
-- Worker requests used: about 400 (probes). Duration: about 115 GB-s of the 13,000 a day.
-- Starting at 21:00 UTC keeps any outage to three hours, late in the UTC day.
-
-## Run it
-
-```bash
-./deploy.sh                                                       # prints the URL
-nohup node g3.mjs --url https://webcast-spike.<sub>.workers.dev --start 21:00 > results/run.out 2>&1 &
-```
-
-Launch it a few minutes before 21:00 UTC. Probes start at once, the pump at 21:00, and the script exits at 00:00 UTC. The PC must stay awake and online until then. Then:
+About 30 minutes, most of it waiting.
 
 ```bash
-./analytics.sh 2026-MM-DD      # the UTC date of the run; read it after 00:00 UTC
-./delete.sh                    # removes the Worker, its Durable Objects and the key
+./access.sh                    # the spike's Access app on spike.<domain>
+./deploy.sh                    # prints the workers.dev URL; checks every gate
+URL=https://webcast-spike.<sub>.workers.dev
+
+node misc.mjs --url $URL &     # 11 minutes; runs alongside the rest
+node g2.mjs --url $URL         # about 1 minute
+node g4.mjs --url $URL         # about 2 minutes, plus up to 35 s of burn
 ```
 
-## Reading the result
+G1 needs you in a browser:
 
-| What you see | Meaning |
-|---|---|
-| Probes fail after the pump passes about 100,000 (`first_probe_failure` is set) | **Raw counting.** `MSG_WEIGHT` stays 1.0, so capacity is about 4 stream-hours a day at 250 ms bundling (design, section 6). The time from the pump crossing 100,000 to the first failure is the enforcement lag, which lowers `QUOTA_HARD`. |
-| No probe fails **and** `analytics.sh` shows `raw_total_if_messages_count_1to1` above 100,000 for the day | **20:1 counting on Free.** `MSG_WEIGHT` becomes 0.05. |
-| No probe fails, but the raw total is under 100,000 | Inconclusive (the messages were not all recorded). Run it again with more messages. |
+1. Open `https://spike.<domain>/` and log in with the emailed code. Section 1 shows the report the Worker made for the upgrade. Leave the tab open.
+2. Click the cross-site link. It tries the same upgrade from workers.dev, another site.
+3. Run `node g1.mjs --url $URL --spike-host spike.<domain>`. It tries upgrades with no login, a junk cookie and a junk header, then prints what the browser runs reported.
+4. With the page still open, run `./detach.sh` and watch section 2 of the page: does the held socket close?
 
-A pump that keeps going proves nothing on its own: enforcement may apply only to new requests, or may lag. The probes are the evidence.
+Then:
 
-`analytics.sh` also shows whether messages appear as Durable Object invocations at all, and the GB-s for a busy room (handler time or wall clock). The design needs both numbers.
+```bash
+./deploy.sh                    # re-attaches the hostname
+./redeploy-test.sh             # about 4 minutes
+./analytics.sh cpu …           # the two commands g4.mjs printed, 5 minutes after it ran
+./delete.sh                    # Worker, Durable Objects, custom domain, Access app, key
+```
+
+Every runner writes `results/<name>-<time>.jsonl` (git-ignored) and prints a summary.
+
+## Reading the results
+
+- **G1** passes when all three unauthenticated upgrades are refused (a redirect to the Access login, never a 101) and the logged-in same-origin report shows `jwt_header` or `jwt_cookie` with `verified: true`. The report also shows whether the browser sent the cookie at all (the Access cookie is `SameSite=Lax`), and the Origin and `Sec-Fetch-Site` the Worker will check. The cross-site page is expected to fail; if it connects, the Origin check in the design is the only thing stopping a cross-site page.
+- **G2** passes when the stalled viewer's `bufferedAmount` passes 2 MiB. The slow viewer should rise and fall; the normal one should stay near 0. `ba_type` must be `number`.
+- **G4**: the first burn level that fails is the limit, and its error text and close code are the breach behaviour. `bystander` shows whether the breach reset the room for every socket on it. For the fan-out, `analytics.sh cpu` gives p50 to p99.9 CPU per message; the design needs p99.9 at most half the observed limit.
+- **misc**: `cf_country` present; `protocol` is `webcast.v1`; `closed` stays null for the whole idle period if there is no edge idle timeout.
+- **redeploy-test**: `closed` within a few seconds of the deploy means the off switch's immediate deploy really cuts streams.
+
+## Local check (no account)
+
+```bash
+cp wrangler.toml.template wrangler.toml   # then fill the @…@ values; SPIKE_HOST=localhost
+printf 'SPIKE_KEY=%s\n' "$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')" > .dev.vars
+npx wrangler@4.168.0 dev --port 9190
+node g2.mjs --url http://127.0.0.1:9190 --key-file <file holding that key> --seconds 15
+```
+
+Locally (workerd 1.20261123.1, 13 December) G2 passed (stalled viewer 15 MiB, slow viewer 8.7 MiB, normal 0), the burn calibration matched within a few per cent (5, 50, 200 and 1,000 ms took 6, 51, 201 and 1,014 ms), the subprotocol was echoed, and the JWT check verified good header and cookie tokens and rejected wrong audience, issuer and expiry. Local runs prove the scripts, not the platform.
+
+## G3 method
+
+`g3.mjs` pumps 135,000 1 KB messages into one Durable Object and, every 30 s until 00:00 UTC, makes a fresh Durable Object request and a fresh upgrade. Raw counting shows up as those probes failing once the day's requests pass 100,000. A pump that keeps going proves nothing on its own; the probes are the evidence, together with `analytics.sh` showing more than 100,000 raw requests for the day.
 
 ## Result, 12 December 2026: 20:1 on Free
 

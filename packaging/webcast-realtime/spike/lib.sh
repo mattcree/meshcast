@@ -41,3 +41,31 @@ spike_url() {
 	[[ -n $sub ]] || die "the account has no workers.dev subdomain"
 	echo "https://$NAME.$sub.workers.dev"
 }
+
+# cfapi METHOD PATH [JSON-BODY] → prints .result (null for an empty 2xx). The
+# body goes on stdin, the token in a header file: neither is on a command line.
+cfapi() {
+	local method=$1 path=$2 body=${3:-} resp status
+	resp=$(printf '%s' "$body" | curl -sS -X "$method" -w '\n%{http_code}' \
+		-H "Content-Type: application/json" \
+		-H @<(printf 'Authorization: Bearer %s\n' "$(tr -d '[:space:]' <"$CF_TOKEN_FILE")") \
+		${body:+--data-binary @-} "$API$path") || die "request failed: $method $path"
+	status=${resp##*$'\n'}
+	resp=${resp%$'\n'*}
+	if [[ $status == 2?? && -z ${resp//[[:space:]]/} ]]; then
+		echo null
+		return
+	fi
+	if [[ $status != 2?? || $(jq -r '.success' <<<"$resp" 2>/dev/null) != true ]]; then
+		echo "Cloudflare API error on $method $path (HTTP $status): $(jq -r '[.errors[]? | "\(.code) \(.message)"] | join("; ")' <<<"$resp" 2>/dev/null)" >&2
+		exit 1
+	fi
+	jq -c '.result' <<<"$resp"
+}
+
+# The spike's custom hostname and its Access app, written by access.sh.
+SPIKE_ENV=spike.env
+SPIKE_HOST=${SPIKE_HOST:-spike.$apex}
+host_re='^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$'
+[[ $SPIKE_HOST =~ $host_re ]] || die "SPIKE_HOST is not a hostname"
+export SPIKE_HOST SPIKE_ENV

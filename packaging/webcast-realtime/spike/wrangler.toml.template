@@ -3,11 +3,14 @@ name = "webcast-spike"
 main = "src/index.js"
 compatibility_date = "2026-11-01"
 
-# workers.dev only: nothing is attached to the webcast domain. Every route
-# needs the x-spike-key header, so a stranger who finds the URL gets a 404
-# without touching a Durable Object.
+# Two ways in. workers.dev: every route needs the x-spike-key header, so a
+# stranger gets a 404 without touching a Durable Object. SPIKE_HOST: a custom
+# domain behind its own Access app (./access.sh creates it before any deploy).
 workers_dev = true
 preview_urls = false
+
+# Top-level key: must stay above the first [table].
+@ROUTES@
 
 [[durable_objects.bindings]]
 name = "ROOM"
@@ -16,3 +19,9 @@ class_name = "Room"
 [[migrations]]
 tag = "v1"
 new_sqlite_classes = ["Room"]
+
+[vars]
+SPIKE_HOST = "@SPIKE_HOST@"
+TEAM_DOMAIN = "@TEAM_DOMAIN@"
+SPIKE_AUD = "@SPIKE_AUD@"
+CROSS_URL = "@CROSS_URL@"
