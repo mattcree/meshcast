@@ -9,8 +9,11 @@
 #   check_free_plan     the account has no paid or usage-billed subscription
 #                       (Workers Paid is $5/month, so it shows up here). Needs
 #                       "Account · Billing: Read" on the scoped token.
-#   check_bindings F    the rendered wrangler config F binds nothing billable:
-#                       only Durable Objects, vars and routes, and no Realtime.
+#   check_bindings F    the rendered wrangler config F binds nothing billable
+#                       (only Durable Objects, vars and routes, and no Realtime)
+#                       and opens no side door past Access: workers_dev and
+#                       preview_urls must both be set to false. The key-gated
+#                       spike passes --allow-workers-dev as a second argument.
 #
 # Callers set CF_TOKEN_FILE and ACCOUNT_ID, and define die and say.
 
@@ -62,20 +65,29 @@ check_free_plan() {
 }
 
 check_bindings() {
-	local toml=$1
-	python3 - "$toml" <<'PY' || die "$toml binds something that could cost money (see above). Deploy refused."
+	local toml=$1 workers_dev=${2:-}
+	python3 - "$toml" "$workers_dev" <<'PY' || die "$toml binds something that could cost money or skip Access (see above). Deploy refused."
 import sys, tomllib
 cfg = tomllib.load(open(sys.argv[1], "rb"))
+allow_workers_dev = sys.argv[2] == "--allow-workers-dev"
+bad = []
+# Public side doors. wrangler treats a missing workers_dev as true, so both
+# keys must be present and false. Only the key-gated spike may use workers.dev.
+if cfg.get("preview_urls") is not False:
+    bad.append("preview_urls must be set to false (preview URLs skip Access)")
+if cfg.get("workers_dev") is not False and not allow_workers_dev:
+    bad.append("workers_dev must be set to false (a workers.dev URL skips Access)")
 # Everything wrangler accepts that is not on this list (KV, R2, D1, AI, queues,
 # services, browser, images, email, hyperdrive, vectorize, analytics, ...) is refused.
 allowed = {"name", "main", "compatibility_date", "compatibility_flags", "workers_dev",
            "preview_urls", "routes", "build", "durable_objects", "migrations", "vars"}
-bad = sorted(set(cfg) - allowed)
+bad += sorted(set(cfg) - allowed)
 for b in cfg.get("durable_objects", {}).get("bindings", []):
     if set(b) - {"name", "class_name"}:
         bad.append(f"durable_objects binding {b.get('name')} points at another script")
-if set(cfg.get("durable_objects", {})) - {"bindings"}:
-    bad.append("durable_objects has keys other than bindings")
+# code_update_strategy is how the off switch makes rooms take new code at once.
+if set(cfg.get("durable_objects", {})) - {"bindings", "code_update_strategy"}:
+    bad.append("durable_objects has keys other than bindings and code_update_strategy")
 # Cloudflare Realtime bills by usage even on the Free plan.
 if any("REALTIME" in k.upper() for k in cfg.get("vars", {})):
     bad.append("vars name Cloudflare Realtime (usage-billed even on Free)")

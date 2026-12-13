@@ -40,7 +40,7 @@ for k, v in {"@ROUTES@": routes, "@SPIKE_HOST@": host, "@TEAM_DOMAIN@": team, "@
 assert not re.search(r"@[A-Z_]+@", s), "unfilled placeholder"
 print(s, end="")
 PY
-check_bindings wrangler.toml
+check_bindings wrangler.toml --allow-workers-dev
 
 say "Deploying $NAME"
 if [[ ${1:-} == --immediate ]]; then
