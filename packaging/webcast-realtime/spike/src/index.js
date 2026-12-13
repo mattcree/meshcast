@@ -10,6 +10,9 @@
 //      G4  /g4/burn /g4/fan?role=      CPU limit per message; CPU for 1 MiB fan-out
 //          /hold                       idle timeout, subprotocol echo, redeploy cut
 //          /g1/report                  the G1 reports the browser runs left behind
+//      D1  /d1/pub /d1/view?mode=      step 0b: a real-shaped room (bundles, the
+//                                      design's send rule, a 60 s alarm that calls
+//                                      a registry object) for duration and resets
 //    and one unkeyed static page, /g1/cross, a cross-site page for G1.
 //
 // 2. SPIKE_HOST, a custom domain behind its own Cloudflare Access app (same policy
@@ -17,7 +20,8 @@
 //      /           the test page        /g1/ws    the upgrade under test
 //      /g1/hold    a socket held open for the domain-detach test
 //
-// Room has no timers. Its state is memory only; the only storage it touches is none.
+// Room has no timers. Its state is memory only; the only storage it touches is
+// the D1 room's alarm (one row write a minute), as in the design.
 
 const enc = new TextEncoder();
 const dec = new TextDecoder();
@@ -73,6 +77,8 @@ export default {
         "/g4/burn": "g4burn",
         "/g4/fan": "g4fan",
         "/hold": "hold",
+        "/d1/pub": "d1",
+        "/d1/view": "d1",
       };
       if (!rooms[p]) return notFound();
       return await room(env, rooms[p], url).fetch(request);
@@ -212,6 +218,15 @@ ws.onclose = (e) => { if (o.textContent.startsWith("upgrade failed")) o.textCont
 const G2_BA_STOP = 16 << 20; // stop sending to a viewer whose backlog passes this
 const G2_SENT_CAP = 32 << 20; // and never send any viewer more than this
 
+// D1: the design's room limits (section 5).
+const D1 = {
+  BUFFER_MAX: 3 << 20, // bundles kept since the latest KEY
+  JOIN_BUFFER_MAX: 1.5 * (1 << 20), // a joiner gets the buffer only up to this
+  BA_LIMIT: 2 << 20, // a viewer past this backlog waits for the next KEY
+  SLOW_CLOSE_MS: 20_000, // and is closed with 4009 after this long over it
+  ALARM_MS: 60_000,
+};
+
 function burn(iters) {
   let x = 0x9e3779b9 | 0;
   for (let i = 0; i < iters; i++) {
@@ -223,14 +238,17 @@ function burn(iters) {
 }
 
 export class Room {
-  constructor(ctx) {
+  constructor(ctx, env) {
     this.ctx = ctx;
+    this.env = env;
     this.inst = crypto.randomUUID().slice(0, 8); // changes when the object is reset
     this.n = 0;
     this.started = Date.now();
     this.sent = new Map(); // socket id -> bytes sent (G2)
     this.lastReport = 0;
     this.reports = []; // G1
+    this.d1 = null; // D1 relay state, made on the first publisher
+    this.reg = { reports: 0, msgs: 0 }; // D1 registry side
   }
 
   async fetch(request) {
@@ -245,6 +263,13 @@ export class Room {
       return json({ ok: true });
     }
     if (url.pathname === "/g1/report") return json({ inst: this.inst, reports: this.reports });
+    if (url.pathname === "/d1/report") {
+      // The registry object: count the room's report, answer as the real one would.
+      const r = await request.json();
+      this.reg.reports++;
+      this.reg.msgs += Number(r.msgs) || 0;
+      return json({ ok: true, inst: this.inst, reports: this.reg.reports, msgs: this.reg.msgs, stop: false });
+    }
     if (request.headers.get("upgrade") !== "websocket") return notFound();
 
     const role =
@@ -256,12 +281,16 @@ export class Room {
         "/g4/burn": "g4burn",
         "/hold": "hold",
         "/g1/hold": "hold",
+        "/d1/pub": "d1pub",
+        "/d1/view": "d1view",
       }[url.pathname] || (url.pathname === "/g4/fan" && url.searchParams.get("role") === "send" ? "g4send" : "g4view");
     const mode = (url.searchParams.get("mode") || "").replace(/[^a-z0-9]/g, "").slice(0, 16);
     const pair = new WebSocketPair();
     // Hibernation API, as the real room will use. No auto-response.
     this.ctx.acceptWebSocket(pair[1], [role]);
-    pair[1].serializeAttachment({ role, mode, id: crypto.randomUUID() });
+    const id = crypto.randomUUID();
+    pair[1].serializeAttachment({ role, mode, id });
+    if (role === "d1pub" || role === "d1view") await this.d1Join(pair[1], role, mode, id);
     const offered = (request.headers.get("sec-websocket-protocol") || "").split(",").map((s) => s.trim());
     const headers = offered.includes(SUBPROTO) ? { "sec-websocket-protocol": SUBPROTO } : {};
     return new Response(null, { status: 101, webSocket: pair[0], headers });
@@ -282,6 +311,8 @@ export class Room {
         return this.g4burn(ws, msg);
       case "g4send":
         return this.g4fan(ws, msg);
+      case "d1pub":
+        return this.d1Bundle(ws, msg);
       case "hold":
         ws.send(JSON.stringify({ inst: this.inst, t: Date.now(), up_s: Math.round((Date.now() - this.started) / 1000) }));
         return;
@@ -348,7 +379,161 @@ export class Room {
     sender.send(JSON.stringify({ n: this.n, views, max_ba: maxBa }));
   }
 
+  // ---------------------------------------------------------------- D1 / R1
+  // A real-shaped stream room: the design's section 5 with the media replaced by
+  // filler. A bundle is binary: byte 0 flags (1 KEY, 2 THUMB), bytes 1-4 seq.
+
+  d1State() {
+    if (!this.d1) {
+      this.d1 = {
+        buffer: [], // bundles since the latest KEY
+        bufBytes: 0,
+        thumb: null,
+        viewers: new Map(), // id -> { mode, over_since, sent }
+        msgs: 0,
+        bytesIn: 0,
+        closes: {}, // code -> count, closes the room made
+        alarms: 0,
+        regOk: 0,
+        regFail: 0,
+        regMs: null,
+        lastStats: 0,
+        gopTooLarge: 0,
+      };
+    }
+    return this.d1;
+  }
+
+  async d1Join(ws, role, mode, id) {
+    const d = this.d1State();
+    if (role === "d1pub") {
+      // The 60 s alarm, as in the design: one row write each time it is set.
+      if ((await this.ctx.storage.getAlarm()) == null) await this.ctx.storage.setAlarm(Date.now() + D1.ALARM_MS);
+      return;
+    }
+    // A joiner gets the buffer only if it is small; otherwise it waits for a KEY.
+    const v = { mode: "WAITING_KEY", over_since: null, sent: 0, mode_q: mode };
+    if (d.buffer.length && d.bufBytes <= D1.JOIN_BUFFER_MAX) {
+      for (const b of d.buffer) {
+        ws.send(b);
+        v.sent += b.byteLength;
+      }
+      v.mode = "LIVE";
+    }
+    d.viewers.set(id, v);
+  }
+
+  d1Bundle(pub, msg) {
+    const d = this.d1State();
+    if (typeof msg === "string") {
+      pub.send(JSON.stringify({ inst: this.inst, id: this.ctx.id.toString() }));
+      return;
+    }
+    const b = new Uint8Array(msg);
+    d.msgs++;
+    d.bytesIn += b.byteLength;
+    const flags = b[0];
+    if (flags & 2) {
+      d.thumb = msg; // THUMB: kept, never fanned out
+      return;
+    }
+    const key = (flags & 1) === 1;
+    if (key) {
+      d.buffer = [msg];
+      d.bufBytes = b.byteLength;
+    } else if (d.bufBytes + b.byteLength <= D1.BUFFER_MAX) {
+      d.buffer.push(msg);
+      d.bufBytes += b.byteLength;
+    } else d.gopTooLarge++;
+
+    // The send rule (design section 5).
+    const now = Date.now();
+    for (const v of this.ctx.getWebSockets("d1view")) {
+      const att = v.deserializeAttachment() || {};
+      let st = d.viewers.get(att.id);
+      if (!st) {
+        st = { mode: "WAITING_KEY", over_since: null, sent: 0, mode_q: att.mode };
+        d.viewers.set(att.id, st);
+      }
+      const ba = typeof v.bufferedAmount === "number" ? v.bufferedAmount : 0;
+      if (ba > D1.BA_LIMIT) {
+        st.over_since ??= now;
+        if (now - st.over_since > D1.SLOW_CLOSE_MS) {
+          this.d1Close(v, att.id, 4009, "connection too slow");
+          continue;
+        }
+        st.mode = "WAITING_KEY";
+        continue;
+      }
+      st.over_since = null;
+      if (st.mode === "WAITING_KEY" && !key) continue;
+      if (key) st.mode = "LIVE";
+      v.send(msg);
+      st.sent += b.byteLength;
+    }
+
+    if (now - d.lastStats >= 1000) {
+      d.lastStats = now;
+      const views = [];
+      for (const v of this.ctx.getWebSockets("d1view")) {
+        const att = v.deserializeAttachment() || {};
+        const st = d.viewers.get(att.id) || {};
+        views.push({ q: att.mode, mode: st.mode, ba: v.bufferedAmount, sent: st.sent });
+      }
+      pub.send(
+        JSON.stringify({
+          t: now,
+          inst: this.inst,
+          up_s: Math.round((now - this.started) / 1000),
+          msgs: d.msgs,
+          buf: d.bufBytes,
+          gop_too_large: d.gopTooLarge,
+          closes: d.closes,
+          alarms: d.alarms,
+          reg_ok: d.regOk,
+          reg_fail: d.regFail,
+          reg_ms: d.regMs,
+          views,
+        }),
+      );
+    }
+  }
+
+  d1Close(ws, id, code, reason) {
+    const d = this.d1State();
+    d.closes[code] = (d.closes[code] || 0) + 1;
+    d.viewers.delete(id);
+    try {
+      ws.close(code, reason);
+    } catch {
+      // already closing
+    }
+  }
+
+  // The 60 s alarm: re-arm first, report to the registry object, stop when empty.
+  async alarm() {
+    const d = this.d1State();
+    d.alarms++;
+    const live = this.ctx.getWebSockets("d1pub").length + this.ctx.getWebSockets("d1view").length;
+    if (live === 0) return; // no re-arm: the room stops
+    await this.ctx.storage.setAlarm(Date.now() + D1.ALARM_MS);
+    const t0 = Date.now();
+    try {
+      const r = await this.env.ROOM.get(this.env.ROOM.idFromName("registry:d1")).fetch("https://do/d1/report", {
+        method: "POST",
+        body: JSON.stringify({ msgs: d.msgs, viewers: this.ctx.getWebSockets("d1view").length }),
+      });
+      await r.json();
+      d.regOk++;
+    } catch {
+      d.regFail++;
+    }
+    d.regMs = Date.now() - t0;
+  }
+
   async webSocketClose(ws, code, reason) {
+    const att = ws.deserializeAttachment() || {};
+    if (att.role === "d1view" && this.d1) this.d1.viewers.delete(att.id);
     try {
       ws.close(code === 1005 || code === 1006 ? 1000 : code, reason);
     } catch {

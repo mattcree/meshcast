@@ -1,4 +1,4 @@
-# Spike: Workers Free platform checks (step 0)
+# Spike: Workers Free platform checks (steps 0 and 0b)
 
 A throwaway Worker for step 0 of the Worker-relay design ("Webcast Relay Design", section 11). It settles the platform questions the design cannot answer from documentation, before any media code is written. It is not the webcast: it is deployed as `webcast-spike`, never touches the webcast hostnames, and is deleted afterwards.
 
@@ -71,6 +71,69 @@ node g2.mjs --url http://127.0.0.1:9190 --key-file <file holding that key> --sec
 ```
 
 Locally (workerd 1.20261123.1, 13 December) G2 passed (stalled viewer 15 MiB, slow viewer 8.7 MiB, normal 0), the burn calibration matched within a few per cent (5, 50, 200 and 1,000 ms took 6, 51, 201 and 1,014 ms), the subprotocol was echoed, and the JWT check verified good header and cookie tokens and rejected wrong audience, issuer and expiry. Local runs prove the scripts, not the platform.
+
+## Step 0b: the second spike
+
+The same Worker, extended for the design's step 0b (section 11). Four questions:
+
+| # | Question | Runner | Decides |
+|---|---|---|---|
+| **G3b** | How does Free count incoming WebSocket messages? | `g3.mjs` with the G3b options | `MSG_WEIGHT` |
+| **D1 / R1** | Is a real-shaped room billed by handler time or wall time? Does it get reset? | `d1.mjs`, then `analytics.sh room` | `ROOM_HOURS_MAX`; the 2 % and 50 ms CPU targets |
+| **AX** | Do requests that Access refuses use the account's Worker requests? | `ax.mjs`, then `analytics.sh workers` | Whether a stranger can use up the allowance without logging in |
+| **G1c** | G1 in Chrome | the G1 page, then `g1.mjs` | Confirms the streamers' browser |
+
+**G3b changed from the design.** The design pumped 2 million messages and passed if no probe failed. At 20:1 that is exactly 100,000, the whole allowance, so the run would fail at its own end even if 20:1 is right, and a pass would only bound the weight. Instead `g3.mjs` now pumps **until probes start failing**, up to 2.4 million, and stops two failures later. The weight is `100,000 / messages sent when failures began` (slightly high, because probes and upgrades count too). About 0.05 means 20:1; about 1 means raw counting; no failure at 2.4 million means at most 0.042, and the design uses 0.05.
+
+### Cost
+
+- **G3b uses up every Durable Object request on the account for the rest of that UTC day.** Only the spike uses Durable Objects (your site doesn't), so nothing else breaks. That's why D1 has to run on the day *before* G3b. Upload about 170 MB.
+- **D1** downloads about **5.5 GB** in 15 minutes (8 viewers × 6 Mbit/s, about 48 Mbit/s) and uploads about 0.7 GB. If your connection can't take 50 Mbit/s down, run `--viewers 4` (about 24 Mbit/s); `d1.mjs` warns after 30 s if the viewers fall behind.
+- **AX** sends 1,000 requests with no login and 200 with no key: at most 1,200 of the 100,000 Worker requests your account gets a day.
+- Probes: about 1,000 Worker requests over the day.
+
+### Run order
+
+Day A (any evening, at least an hour before 00:00 UTC):
+
+```bash
+./access.sh && ./deploy.sh            # as in step 0; prints the workers.dev URL
+URL=https://webcast-spike.<sub>.workers.dev
+node ax.mjs --url $URL --spike-host spike.<domain>       # 2 minutes; keep the G1 page closed meanwhile
+# G1c: open https://spike.<domain>/ in Chrome, log in, click the cross-site link, then:
+node g1.mjs --url $URL --spike-host spike.<domain>
+node d1.mjs --url $URL                # 15 minutes, about 5.5 GB down
+# about 5 minutes later, the two commands ax.mjs and d1.mjs printed:
+./analytics.sh workers <from> <to>
+./analytics.sh room <object-id> <from> <to>
+```
+
+Then, before bed on day A, start G3b. It waits until 01:00 UTC, pumps for about 40 minutes, then probes every 5 minutes until 00:00 UTC. `systemd-inhibit` keeps the PC from sleeping:
+
+```bash
+systemd-inhibit --what=sleep:idle --why="webcast spike G3b" \
+  node g3.mjs --url $URL --messages 2400000 --rate 1000 --pumps 4 --size 64 \
+    --probe-every 10 --probe-after 300 --start 01:00 > results/g3b.out 2>&1 &
+```
+
+Day B: once `results/g3b.out` shows the pump stopped and some probes after it, you can stop it early (Ctrl+C or `kill`). The rest only checks the failures last until the reset. Then:
+
+```bash
+./analytics.sh                        # today's raw totals
+./delete.sh                           # saves every day's analytics to results/ first, then deletes
+```
+
+`delete.sh` now saves the analytics itself (`./analytics.sh save`, one `results/analytics-<day>.json` per UTC day since the deploy, with per-object and five-minute detail) and refuses to delete if that fails, or within 10 minutes of the last run, because the analytics arrive late. `--without-analytics` is for emergencies only.
+
+### Reading the results
+
+- **G3b**: the summary's `weight_estimate` and `messages_when_failures_began`. The saved analytics' `doByFiveMinutes` shows when Cloudflare began answering with errors.
+- **D1**: `active_fraction_of_window` from `analytics.sh room`. Well under 1 means handler-time billing: `ROOM_HOURS_MAX` can count active time, not wall time. Close to 1 means wall time, and the guard stays.
+- **R1**: `resets` in `d1.mjs`'s summary (instance changes), and CPU per message p99 and p99.9 against the design's 50 ms; `cpu_fraction_of_window` against 2 %.
+- **AX**: in the window, `webcast-spike` requests near 200 (the control) mean refused requests are free; near 1,200 means they count.
+- **G1c**: as G1.
+
+Local check (13 December, `wrangler dev`): D1 for 90 s with 8 viewers ran without resets or gaps for normal viewers. The alarm reported to the registry object (7 ms). The 2 Mbit/s viewer was held at about 2 MiB of backlog and moved to waiting for keyframes. It was never closed, because its backlog hovers around the limit; it gets a keyframe slideshow. G3b's four pumps held 1,000 messages a second and stopped two failed probes after the server was killed. AX's control requests got 404 from the Worker.
 
 ## Results, 13 December 2026: G1 and G2 pass, G3 and G4 need a second run
 

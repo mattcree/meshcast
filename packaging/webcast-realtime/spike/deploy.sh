@@ -48,6 +48,9 @@ if [[ ${1:-} == --immediate ]]; then
 else
 	wr deploy
 fi
+# The first deploy of a run marks the day analytics.sh save starts from.
+mkdir -p results
+[[ -s results/.deployed-at ]] || date -u +%FT%TZ >results/.deployed-at
 say "Uploading the spike key as a Worker secret"
 tr -d '[:space:]' <"$KEY_FILE" | wr secret put SPIKE_KEY >/dev/null
 
