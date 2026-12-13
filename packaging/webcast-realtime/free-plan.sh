@@ -1,0 +1,67 @@
+# shellcheck shell=bash
+# Money guards, sourced by deploy.sh and spike/deploy.sh. Both fail closed.
+#
+# The only spend limit that is really a hard cap is the Workers Free plan: over
+# a limit, requests fail; nothing is metered. Cloudflare's spending limits exist
+# only for paid accounts and are "not a hard cap" (open WebSockets keep going).
+# So a deploy is refused unless:
+#
+#   check_free_plan     the account has no paid or usage-billed subscription
+#                       (Workers Paid is $5/month, so it shows up here). Needs
+#                       "Account · Billing: Read" on the scoped token.
+#   check_bindings F    the rendered wrangler config F binds nothing billable:
+#                       only Durable Objects, vars and routes, and no Realtime.
+#
+# Callers set CF_TOKEN_FILE and ACCOUNT_ID, and define die and say.
+
+check_free_plan() {
+	local body
+	body=$(curl -sS -H @<(printf 'Authorization: Bearer %s\n' "$(tr -d '[:space:]' <"$CF_TOKEN_FILE")") \
+		"https://api.cloudflare.com/client/v4/accounts/$ACCOUNT_ID/subscriptions?per_page=50") ||
+		die "could not read the account's subscriptions"
+	if ! jq -e '.success == true' <<<"$body" >/dev/null; then
+		die "cannot read the account's subscriptions ($(jq -r '[.errors[]?.message] | join("; ")' <<<"$body")).
+       Add 'Account · Billing: Read' to the token in $CF_TOKEN_FILE. Deploy refused:
+       without it there is no proof the account is still on Workers Free."
+	fi
+	jq -e '(.result_info.total_count // 0) <= 50' <<<"$body" >/dev/null || die "more than 50 subscriptions; check by hand"
+
+	# Every subscription that is not over, one line each, for the record.
+	say "Account subscriptions:"
+	jq -r '.result[] | select(.state != "Cancelled" and .state != "Expired") |
+		"      \(.rate_plan.public_name // .rate_plan.id // "?") [\(.state)] \(.price // 0) \(.currency // "") \(.frequency // "")"' <<<"$body"
+
+	# Refuse a price above zero, or any priced component that bills by usage
+	# or is switched on.
+	local paid
+	paid=$(jq -r '.result[] | select(.state != "Cancelled" and .state != "Expired") |
+		select((.price // 0) > 0 or any(.component_values[]?; (.price // 0) > 0 and (.kind == "usage" or (.value // 0) > 0))) |
+		(.rate_plan.public_name // .rate_plan.id // .id)' <<<"$body")
+	[[ -z $paid ]] || die "the account has paid or usage-billed subscriptions:
+       ${paid//$'\n'/$'\n'       }
+       This Worker is only safe on Workers Free. Deploy refused."
+}
+
+check_bindings() {
+	local toml=$1
+	python3 - "$toml" <<'PY' || die "$toml binds something that could cost money (see above). Deploy refused."
+import sys, tomllib
+cfg = tomllib.load(open(sys.argv[1], "rb"))
+# Everything wrangler accepts that is not on this list (KV, R2, D1, AI, queues,
+# services, browser, images, email, hyperdrive, vectorize, analytics, ...) is refused.
+allowed = {"name", "main", "compatibility_date", "compatibility_flags", "workers_dev",
+           "preview_urls", "routes", "build", "durable_objects", "migrations", "vars"}
+bad = sorted(set(cfg) - allowed)
+for b in cfg.get("durable_objects", {}).get("bindings", []):
+    if set(b) - {"name", "class_name"}:
+        bad.append(f"durable_objects binding {b.get('name')} points at another script")
+if set(cfg.get("durable_objects", {})) - {"bindings"}:
+    bad.append("durable_objects has keys other than bindings")
+# Cloudflare Realtime bills by usage even on the Free plan.
+if any("REALTIME" in k.upper() for k in cfg.get("vars", {})):
+    bad.append("vars name Cloudflare Realtime (usage-billed even on Free)")
+for b in bad:
+    print(f"error: not allowed: {b}", file=sys.stderr)
+sys.exit(1 if bad else 0)
+PY
+}

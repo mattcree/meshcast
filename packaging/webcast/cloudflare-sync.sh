@@ -28,6 +28,7 @@
 # and, for ../webcast-realtime/deploy.sh and webcast-off.sh (the Worker):
 #   Account · Workers Scripts · Edit
 #   Zone · Workers Routes · Edit (same zone)
+#   Account · Billing · Read     (deploy refuses unless the account is on Workers Free)
 # and save it (just the token) to ~/.config/webcast/cloudflare-token with mode 600.
 # The token is never printed or written anywhere else.
 set -euo pipefail

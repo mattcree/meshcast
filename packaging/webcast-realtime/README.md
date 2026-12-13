@@ -56,7 +56,7 @@ You need a Cloudflare account with the domain on it, Zero Trust enabled (Free pl
 4. Run `../webcast/cloudflare-sync.sh`. It creates the Access policies and apps and writes the team name and audience tags into `webcast.env`.
 5. Run `./deploy.sh`.
 
-`deploy.sh` runs `cargo fmt`, `clippy` and the tests and refuses to deploy if any fail. It uses only the scoped token, never a saved `wrangler login`.
+`deploy.sh` runs `cargo fmt`, `clippy` and the tests and refuses to deploy if any fail. It also refuses unless the account is on Workers Free with no paid or usage-billed subscription, and unless the Worker binds nothing billable (`free-plan.sh`). That check reads the account's subscriptions, so the token needs Billing: Read. It refuses this Realtime build too, because Realtime bills by usage even on Free. It uses only the scoped token, never a saved `wrangler login`.
 
 To add or remove a person: edit `allowed-users.txt`, then run `cloudflare-sync.sh` and `deploy.sh` again.
 

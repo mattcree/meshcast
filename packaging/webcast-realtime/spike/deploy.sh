@@ -12,7 +12,13 @@ if [[ ! -s $KEY_FILE ]]; then
 fi
 [[ $(stat -c %a "$KEY_FILE") == 600 ]] || die "$KEY_FILE must be mode 600"
 
+# shellcheck source=../free-plan.sh
+. ../free-plan.sh
+say "Checking the account is on the free plan"
+check_free_plan
+
 cp wrangler.toml.template wrangler.toml
+check_bindings wrangler.toml
 say "Deploying $NAME"
 wr deploy
 say "Uploading the spike key as a Worker secret"

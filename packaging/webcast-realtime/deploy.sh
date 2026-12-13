@@ -11,7 +11,12 @@
 # Wrangler authenticates with the scoped API token in
 # ~/.config/webcast/cloudflare-token (the same one cloudflare-sync.sh uses; it
 # additionally needs Account · Workers Scripts: Edit and Zone · Workers Routes:
-# Edit). A saved `wrangler login` is never used: it is far broader than needed.
+# Edit, and Account · Billing: Read for the free-plan check). A saved
+# `wrangler login` is never used: it is far broader than needed.
+#
+# Refuses to deploy unless the account is on Workers Free and the Worker binds
+# nothing billable (free-plan.sh). That refuses this Realtime build too:
+# Realtime bills by usage even on Free.
 set -euo pipefail
 cd "$(dirname "$0")"
 umask 077
@@ -57,6 +62,13 @@ wr() {
 	CLOUDFLARE_API_TOKEN=$(tr -d '[:space:]' <"$CF_TOKEN_FILE") CLOUDFLARE_ACCOUNT_ID=$ACCOUNT_ID \
 		"${WRANGLER[@]}" "$@"
 }
+
+# Money guards (free-plan.sh): the account must be on Workers Free with nothing
+# paid or usage-billed, and the Worker may bind nothing billable.
+# shellcheck source=free-plan.sh
+. ./free-plan.sh
+say "Checking the account is on the free plan"
+check_free_plan
 
 # allowed-users.txt → {"email":"role"}; same strict rules as everywhere else.
 email_re='^[a-z0-9._%+-]+@[a-z0-9-]+(\.[a-z0-9-]+)+$'
@@ -107,6 +119,8 @@ import re
 assert not re.search(r"@[A-Z_]+@", s), "unfilled placeholder"
 print(s, end="")
 PY
+say "Checking the config binds nothing billable"
+check_bindings wrangler.toml
 say "Deploying"
 wr deploy
 
