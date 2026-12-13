@@ -4,8 +4,8 @@
 #
 #   ./analytics.sh [YYYY-MM-DD]
 #
-# Durable Object "requests" vs "inbound WebSocket messages" shows whether
-# messages are counted as invocations at all. Data can lag by a few minutes.
+# Incoming WebSocket messages show up as Durable Object requests (seen 2026-12-12);
+# the periodic inbound-message counter stayed 0 with the Hibernation API.
 cd "$(dirname "$0")"
 . ./lib.sh
 
@@ -13,13 +13,16 @@ day=${1:-$(date -u +%F)}
 [[ $day =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || die "date must be YYYY-MM-DD"
 
 # shellcheck disable=SC2016 # GraphQL variables, not shell
-q='query($a:String!,$d:Date!){viewer{accounts(filter:{accountTag:$a}){
- doInv:durableObjectsInvocationsAdaptiveGroups(limit:100,filter:{date:$d}){dimensions{scriptName status} sum{requests errors}}
- doPer:durableObjectsPeriodicGroups(limit:100,filter:{date:$d}){dimensions{namespaceId} sum{inboundWebsocketMsgCount outboundWebsocketMsgCount activeTime cpuTime exceededCpuErrors exceededMemoryErrors fatalInternalErrors}}
- workers:workersInvocationsAdaptive(limit:100,filter:{date:$d}){dimensions{scriptName status} sum{requests errors}}
+q='query($a:String!,$s:Time!,$e:Time!){viewer{accounts(filter:{accountTag:$a}){
+ doInv:durableObjectsInvocationsAdaptiveGroups(limit:100,filter:{datetime_geq:$s,datetime_lt:$e}){dimensions{scriptName status} sum{requests errors}}
+ doPer:durableObjectsPeriodicGroups(limit:100,filter:{datetime_geq:$s,datetime_lt:$e}){dimensions{namespaceId} sum{inboundWebsocketMsgCount outboundWebsocketMsgCount activeTime cpuTime exceededCpuErrors exceededMemoryErrors fatalInternalErrors}}
+ workers:workersInvocationsAdaptive(limit:100,filter:{datetime_geq:$s,datetime_lt:$e}){dimensions{scriptName status} sum{requests errors}}
 }}}'
 
-jq -n --arg q "$q" --arg a "$ACCOUNT_ID" --arg d "$day" '{query:$q,variables:{a:$a,d:$d}}' |
+end=$(date -u -d "$day + 1 day" +%F)
+# A time range, not the date dimension: the date rollup lags by hours.
+jq -n --arg q "$q" --arg a "$ACCOUNT_ID" --arg s "${day}T00:00:00Z" --arg e "${end}T00:00:00Z" \
+	'{query:$q,variables:{a:$a,s:$s,e:$e}}' |
 	cf /graphql -H 'content-type: application/json' --data @- |
 	jq --arg d "$day" '
 	  if .errors then .errors else

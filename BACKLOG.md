@@ -8,7 +8,8 @@ Legend: **P1** needed for a smooth v1 experience · **P2** valuable · **P3** ni
 
 ## Browser-only experiment (`packaging/webcast/`)
 
-- [ ] **P1 — Run the G3 spike** (`packaging/webcast-realtime/spike/`): does Workers Free count each incoming Durable Object WebSocket message as one request or at 20:1? Decides the Worker-relay capacity (about 4 vs 11 stream-hours a day). Built and tested locally; needs a 21:00–00:00 UTC slot (up to three hours of failed Durable Object requests on the account if counting is raw). Then `./delete.sh`.
+- [x] ~~**P1 — Run the G3 spike**~~ done 2026-12-12: incoming Durable Object WebSocket messages count **20:1** on Free (135,376 raw requests, 94/94 probes ok); duration is handler time. Results in `packaging/webcast-realtime/spike/README.md`.
+- [ ] **P1 — Remaining step-0 gates** of the Worker-relay design: G1 (Access JWT on WebSocket upgrades), G2 (`bufferedAmount` for a stalled viewer), G4 (Free CPU limit per message).
 
 - [ ] **P1 — Field-test webcast**: deploy on Oracle Always Free, publish a window from Chrome on Bluefin at 1080p60 H264 ~8 Mbit/s, watch from 2–3 friends (incl. Windows + phone). Record latency, quality, CPU, and whether game audio comes through. Decides whether the iroh-live daemon path stays.
 - [ ] **P1 — Deploy and field-test multi-stream `packaging/webcast-realtime`** (built and tested locally; the deployed site is the single-stream version and is switched off). Set everyone to `streamer`, sync, deploy, then with 2–3 friends: two streams at once, play/pause, screenshots from a real screen capture, viewer refused on go-live with a real viewer account, budget stop with real media, game audio on Bluefin.

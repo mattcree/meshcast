@@ -5,6 +5,10 @@ cd "$(dirname "$0")"
 
 [[ -f wrangler.toml ]] || cp wrangler.toml.template wrangler.toml
 say "Deleting $NAME"
-wr delete --name "$NAME" --force
+# wrangler deletes the Worker, then exits non-zero when it cannot list KV
+# namespaces with the scoped token (seen 2026-12-13). Check the result ourselves.
+wr delete --name "$NAME" --force || true
+code=$(cf "/accounts/$ACCOUNT_ID/workers/scripts/$NAME/settings" -o /dev/null -w '%{http_code}' 2>/dev/null || true)
+[[ $code == 404 ]] || die "$NAME still exists (HTTP $code); delete it in the dashboard"
 rm -f "$KEY_FILE" wrangler.toml
 say "Deleted. Results stay in results/."
