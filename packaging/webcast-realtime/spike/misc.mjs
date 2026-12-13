@@ -15,6 +15,7 @@ import { parseArgs, logger, sleep, runId } from "./common.mjs";
 const { args, base, wsBase, headers } = parseArgs("usage: node misc.mjs --url https://webcast-spike.<sub>.workers.dev [--idle-min 11]");
 const IDLE_MIN = Number(args["idle-min"] ?? 11);
 const TAG = args.tag || "misc";
+const BUSY_MS = Number(args["busy-ms"] ?? 0); // >0: send a message this often, like a live stream
 const { log, say, file } = logger(TAG);
 say(`log: ${file}`);
 
@@ -34,12 +35,31 @@ ws.onclose = (e) => {
   log({ ev: "hold_close", ...closed });
   say(`held socket CLOSED after ${closed.after_s} s: code=${e.code} reason="${e.reason}"`);
 };
-say(`holding a silent socket for ${IDLE_MIN} min…`);
+const insts = new Set();
+let replies = 0;
+if (BUSY_MS > 0) {
+  ws.onmessage = (m) => {
+    replies++;
+    const inst = JSON.parse(m.data).inst;
+    if (!insts.has(inst)) log({ ev: "instance", inst, after_s: Math.round((Date.now() - opened) / 1000) });
+    if (insts.size && !insts.has(inst)) say(`room instance CHANGED to ${inst} after ${Math.round((Date.now() - opened) / 1000)} s (the room was reset)`);
+    insts.add(inst);
+  };
+}
+say(`holding a ${BUSY_MS > 0 ? `busy socket (a message every ${BUSY_MS} ms)` : "silent socket"} for ${IDLE_MIN} min…`);
 const until = opened + IDLE_MIN * 60000;
-while (Date.now() < until && !closed) await sleep(1000);
+let next = Date.now();
+while (Date.now() < until && !closed) {
+  if (BUSY_MS > 0 && Date.now() >= next && ws.readyState === WebSocket.OPEN) {
+    ws.send("ping");
+    next += BUSY_MS;
+  }
+  await sleep(BUSY_MS > 0 ? Math.min(BUSY_MS, 50) : 1000);
+}
 
 let alive = false;
 if (!closed) {
+  await sleep(500);
   alive = await new Promise((resolve) => {
     const to = setTimeout(() => resolve(false), 15000);
     ws.onmessage = () => {
@@ -49,7 +69,7 @@ if (!closed) {
     ws.send("ping");
   });
 }
-const summary = log({ ev: "summary", idle_min: IDLE_MIN, closed, alive_after_idle: alive, protocol: ws.protocol, country: probe.cf_country });
+const summary = log({ ev: "summary", idle_min: IDLE_MIN, busy_ms: BUSY_MS, replies, instances: [...insts], closed, alive_after_idle: alive, protocol: ws.protocol, country: probe.cf_country });
 console.log(JSON.stringify(summary, null, 2));
 if (!closed) ws.close(1000);
 process.exit(0);

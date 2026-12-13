@@ -72,6 +72,35 @@ node g2.mjs --url http://127.0.0.1:9190 --key-file <file holding that key> --sec
 
 Locally (workerd 1.20261123.1, 13 December) G2 passed (stalled viewer 15 MiB, slow viewer 8.7 MiB, normal 0), the burn calibration matched within a few per cent (5, 50, 200 and 1,000 ms took 6, 51, 201 and 1,014 ms), the subprotocol was echoed, and the JWT check verified good header and cookie tokens and rejected wrong audience, issuer and expiry. Local runs prove the scripts, not the platform.
 
+## Results, 13 December 2026: all four gates pass
+
+Run from 00:45 to 01:15 UTC against production (Workers Free, London). Firefox for the browser part.
+
+| Gate | Result |
+|---|---|
+| **G1** Access JWT on upgrades | **Pass.** Upgrades with no cookie, a junk cookie or a junk header all got `302` to the Access login and never reached the Worker. A logged-in same-origin upgrade carried the JWT **both** as `Cf-Access-Jwt-Assertion` and as the `CF_Authorization` cookie (identical), and both verified: signature, issuer, the app's audience, expiry. `Origin` and `Sec-Fetch-Site: same-origin` arrived. The cross-site page (workers.dev to the spike host) failed with 1006 and never reached the Worker: the `SameSite=Lax` cookie is not sent on a cross-site WebSocket, so Access refuses it. |
+| **G2** `bufferedAmount` | **Pass.** A number on hibernatable sockets, read from the room. At 1 MiB/s: the stalled viewer's backlog rose about 1 MiB a second (after about 4.7 MiB was absorbed by the edge and the kernel) until the room held it at the 16 MiB cap; the 2 Mbit/s viewer rose the same way; the normal viewer stayed at 0. |
+| **G3** message counting | **20:1** (12 December, below). |
+| **G4** CPU | **Pass**, with a finding. One message may use about 30 s of CPU: the 35 s burn was killed at 32.5 s (`exceededResources`, one `exceededCpu` error, every socket closed 1006). Bursts of 1.5 s and 7.9 s completed. **But a room is reset (every socket 1006, new instance) shortly after it has used roughly 0.5 to 1.5 s of CPU within a few seconds**, reproducibly: one "1 s" burn, one "500 ms" burn, or a third "200 ms" burn two seconds apart. Analytics do not label these as CPU errors; they show only as disconnects. Real fan-out, 1 MiB to 8 viewers: **p50 5.6 ms, p99 11.7 ms** CPU per message (about 0.7 ms per MiB sent). |
+| Country | `request.cf.country` and `CF-IPCountry` both present (GB). |
+| Subprotocol | The 101 carries `Sec-WebSocket-Protocol: webcast.v1` back to the client. |
+| Idle timeout | None seen: a silent socket stayed open 11 minutes and still answered. |
+| Immediate redeploy | **Cuts a busy room's sockets** (a message every 250 ms, like a stream) with 1006 about 9 s after the deploy began. A silent, hibernated socket survived and kept working. |
+| Domain detach | The browser's socket **stayed open but went dead**: no reply to any ping for about 90 s after the detach (then the page was reloaded). Detaching alone does not tell a page its stream ended. |
+
+Burn targets were calibrated on the owner's PC; production ran about 1.55 times slower, so the "1 s" burns used about 1.5 s of CPU (analytics). The room was plain JavaScript.
+
+What this changes in the design:
+
+- **G4 rule:** CPU per message is not the constraint; CPU per second in one room is. A 6 Mbit/s stream to 8 viewers costs about 4 ms of CPU a second (under 1 %); resets started at roughly 10 % sustained, so the margin is about 15 to 25 times. Keep any per-message work small and never let a room do bulk work (no re-encoding, no crypto) in a handler.
+- **Off switch:** the immediate deploy really cuts live streams. Detaching the domains does not end them visibly; it only stops traffic. Keep "deploy in OFF mode first, detach second".
+- **G1:** check the JWT on the upgrade (header, falling back to the cookie) and the exact Origin; both are available. Tickets in `Sec-WebSocket-Protocol` work.
+- **G2:** the room-side backpressure design stands; no credit flow control is needed.
+
+Operational notes: the report store in the room is memory only and is cleared when the room is idle, so run `g1.mjs` straight after the browser part. `deploy.sh` now resolves `SPIKE_HOST` through 1.1.1.1: the first run looked the new hostname up through this PC's resolver before its record existed, which cached "no such host" here for 30 minutes (the SOA minimum).
+
+The spike Worker, its Durable Objects, the custom domain, its DNS record, the Access app and the key were deleted at 01:16 UTC.
+
 ## G3 method
 
 `g3.mjs` pumps 135,000 1 KB messages into one Durable Object and, every 30 s until 00:00 UTC, makes a fresh Durable Object request and a fresh upgrade. Raw counting shows up as those probes failing once the day's requests pass 100,000. A pump that keeps going proves nothing on its own; the probes are the evidence, together with `analytics.sh` showing more than 100,000 raw requests for the day.

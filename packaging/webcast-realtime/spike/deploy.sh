@@ -62,10 +62,16 @@ done
 [[ $code == 200 ]] || die "keyed probe got $code, expected 200"
 
 # Without a login, SPIKE_HOST must answer with Access's redirect, never our page.
-# A new custom domain can take a minute or two to get its certificate.
+# A new custom domain can take a minute or two to get its certificate. Resolve
+# it through 1.1.1.1, never this PC's resolver: asking that before the record
+# exists caches "no such host" here (and in the browser) for 30 minutes.
+resp=000
 for _ in $(seq 24); do
-	resp=$(curl -s -o /dev/null -w '%{http_code} %{redirect_url}' "https://$SPIKE_HOST/") || resp="000"
-	[[ $resp != 000* ]] && break
+	ip=$(dig +short @1.1.1.1 "$SPIKE_HOST" A | grep -E '^[0-9.]+$' | head -n1 || true)
+	if [[ -n $ip ]]; then
+		resp=$(curl -s -o /dev/null -w '%{http_code} %{redirect_url}' --resolve "$SPIKE_HOST:443:$ip" "https://$SPIKE_HOST/") || resp=000
+		[[ $resp != 000* ]] && break
+	fi
 	sleep 5
 done
 read -r code redirect <<<"$resp"
